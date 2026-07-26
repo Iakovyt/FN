@@ -4,10 +4,11 @@ use std::str::FromStr;
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
-use crate::config::AppConfig;
+use crate::config::{AppConfig, Mode};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::strategies::{self, StrategyInfo};
+use crate::strategy::{self, schema::{ActiveStrategyInfo, DiagnosticEntry, HistoryEntry}};
 use crate::tgws;
 use crate::zapret::{self, InstallStatus};
 
@@ -206,7 +207,7 @@ pub async fn add_zapret_entry(app: AppHandle, entry: String) -> AppResult<String
     let domain =
         normalize_domain(entry).ok_or_else(|| AppError::InvalidAddress(entry.to_string()))?;
     zapret::add_general_domain(&app, &domain).await?;
-    Ok("list-general.txt".into())
+    Ok("list-general-user.txt".into())
 }
 
 // ---- TGWS ---------------------------------------------------------------
@@ -291,6 +292,54 @@ pub fn get_logs(state: State<AppState>, module: String) -> Vec<String> {
         "tgws" => state.tgws_log.snapshot(),
         _ => Vec::new(),
     }
+}
+
+// ---- Hydra ---------------------------------------------------------------
+
+fn hydra_db_error() -> AppError {
+    AppError::Msg("Hydra: БД недоступна".into())
+}
+
+#[tauri::command]
+pub fn get_active_strategy(state: State<AppState>) -> AppResult<Option<ActiveStrategyInfo>> {
+    let db = state.db.as_ref().ok_or_else(hydra_db_error)?;
+    let conn = db.conn.lock().unwrap();
+    strategy::get_active_strategy_info(&conn)
+}
+
+#[tauri::command]
+pub async fn trigger_rescan(app: AppHandle) -> AppResult<()> {
+    // Always honored regardless of Mode::Auto/Manual — see run_default_rescan's
+    // doc comment. Errors (nothing found, DB unavailable, ...) still surface
+    // to the caller instead of being swallowed the way the background
+    // triggers swallow-and-log them.
+    strategy::benchmark::run_default_rescan(&app).await?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_mode(app: AppHandle, state: State<AppState>, mode: Mode) -> AppResult<()> {
+    state.config.lock().unwrap().hydra.mode = mode;
+    save_config(&app, &state)
+}
+
+#[tauri::command]
+pub async fn get_diagnostics(app: AppHandle) -> Vec<DiagnosticEntry> {
+    crate::diagnostics::checks::run_all(&app).await
+}
+
+#[tauri::command]
+pub async fn run_diagnostic_fix(app: AppHandle, id: String) -> AppResult<()> {
+    crate::diagnostics::checks::run_fix(&app, &id)
+        .await
+        .map_err(AppError::Msg)
+}
+
+#[tauri::command]
+pub fn get_strategy_history(state: State<AppState>, limit: u32) -> AppResult<Vec<HistoryEntry>> {
+    let db = state.db.as_ref().ok_or_else(hydra_db_error)?;
+    let conn = db.conn.lock().unwrap();
+    strategy::get_history(&conn, limit)
 }
 
 // ---- Validation ---------------------------------------------------------

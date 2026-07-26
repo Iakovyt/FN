@@ -23,9 +23,11 @@ $excludedPrefixes = @(
   "src-tauri\gen\",
   "src-tauri\target\",
   "src-tauri\resources\zapret\bin\",
-  "src-tauri\resources\zapret\lists\"
+  "src-tauri\resources\zapret\lists\",
+  "src-tauri\resources\zapret\SHA256SUMS.txt",
+  "src-tauri\resources\zapret\utils\test results\"
 )
-$excludedExtensions = @(".exe", ".dll", ".sys", ".pdb", ".lib", ".exp", ".msi", ".zip")
+$excludedExtensions = @(".exe", ".dll", ".sys", ".pdb", ".lib", ".exp", ".msi", ".zip", ".pyc", ".pyo")
 
 function Get-RelativePath([string]$basePath, [string]$fullPath) {
   $baseUri = [Uri]($basePath.TrimEnd("\") + "\")
@@ -44,7 +46,9 @@ try {
         break
       }
     }
-    !$excludedByPrefix -and $excludedExtensions -notcontains $_.Extension.ToLowerInvariant()
+    $excludedPythonCache = $relative -match '(^|\\)__pycache__(\\|$)'
+    !$excludedByPrefix -and !$excludedPythonCache -and
+      $excludedExtensions -notcontains $_.Extension.ToLowerInvariant()
   }
 
   foreach ($file in $files) {

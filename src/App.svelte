@@ -8,10 +8,14 @@
   import TgwsCard from "./lib/components/TgwsCard.svelte";
   import AutostartRow from "./lib/components/AutostartRow.svelte";
   import StatsBar from "./lib/components/StatsBar.svelte";
+  import StatusCard from "./lib/components/StatusCard.svelte";
+  import BenchmarkProgress from "./lib/components/BenchmarkProgress.svelte";
+  import HistoryTimeline from "./lib/components/HistoryTimeline.svelte";
+  import DiagnosticsPanel from "./lib/components/DiagnosticsPanel.svelte";
   import Toasts from "./lib/components/Toasts.svelte";
   import { toasts, appStart } from "./lib/stores";
   import * as api from "./lib/api";
-  import type { AppConfig, StrategyInfo, Stats } from "./lib/types";
+  import type { AppConfig, StrategyInfo, Stats, ActiveStrategyInfo } from "./lib/types";
 
   let config: AppConfig = {
     zapret: { strategyId: "auto", folderPath: null, gamingMode: false, autoUpdate: true, autoIpset: true, enabled: false },
@@ -29,6 +33,10 @@
   let tgwsLogs: string[] = [];
 
   let stats: Stats = { activeModules: 0, trafficBytesPerSec: 0, uptimeSecs: 0 };
+
+  let activeStrategy: ActiveStrategyInfo | null = null;
+  let rescanBusy = false;
+  let historyPanel: HistoryTimeline;
 
   const MAX_LOG = 20;
   const unlisteners: UnlistenFn[] = [];
@@ -78,7 +86,26 @@
       }),
       await api.onStats((s) => (stats = s)),
       await api.onToast((t) => toasts.fromPayload(t)),
+      await api.onStrategySwitched((p) => {
+        toasts.success(`Hydra: активирована «${p.name}»`);
+        refreshActiveStrategy();
+      }),
+      await api.onStrategyDegraded((p) => {
+        toasts.error(`Hydra: деградация «${p.name}», пересканирую…`);
+      }),
+      await api.onBenchmarkExhausted(() => {
+        toasts.error("Hydra: не удалось найти рабочую стратегию");
+      }),
+      await api.onNoAlternativeFound((p) => {
+        toasts.info(`Hydra: «${p.strategy}» остаётся лучшим вариантом`);
+      }),
+      await api.onOpenHistoryRequest(() => historyPanel?.open()),
     );
+
+    api
+      .getActiveStrategy()
+      .then((s) => (activeStrategy = s))
+      .catch((e) => toasts.error(`Hydra: ${errText(e)}`));
 
     const [savedZapretLogs, savedTgwsLogs] = await Promise.all([
       api.getLogs("zapret"),
@@ -106,6 +133,29 @@
       if (local > stats.uptimeSecs) stats = { ...stats, uptimeSecs: local };
     }, 1000);
   });
+
+  // ---- Hydra handlers -----------------------------------------------------
+
+  async function refreshActiveStrategy() {
+    try {
+      activeStrategy = await api.getActiveStrategy();
+    } catch (e) {
+      toasts.error(`Hydra: ${errText(e)}`);
+    }
+  }
+
+  async function rescan() {
+    if (rescanBusy) return;
+    rescanBusy = true;
+    try {
+      await api.triggerRescan();
+      await refreshActiveStrategy();
+    } catch (e) {
+      toasts.error(`Hydra: ${errText(e)}`);
+    } finally {
+      rescanBusy = false;
+    }
+  }
 
   onDestroy(() => {
     unlisteners.forEach((u) => u());
@@ -323,6 +373,13 @@
   </header>
 
   <div class="content">
+    <StatusCard
+      strategy={activeStrategy}
+      busy={rescanBusy}
+      on:rescan={rescan}
+    />
+    <BenchmarkProgress />
+
     <ZapretCard
       config={config.zapret}
       {strategies}
@@ -370,6 +427,9 @@
     </button>
 
     <AutostartRow enabled={autostartEnabled} busy={autostartBusy} on:change={(e) => toggleAutostart(e.detail)} />
+
+    <HistoryTimeline bind:this={historyPanel} limit={20} />
+    <DiagnosticsPanel />
   </div>
 
   <Toasts />

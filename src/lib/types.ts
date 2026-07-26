@@ -70,3 +70,67 @@ export interface InstallStatus {
   /** Human-readable stage, surfaced while downloading. */
   stage: string;
 }
+
+// ---- Hydra ----------------------------------------------------------------
+//
+// The task spec sketched these events as one discriminated union
+// (`HydraEvent = { type: 'strategy_switched', payload: ... } | ...`), but
+// Tauri doesn't dispatch through a single channel like that — each event
+// name is its own `listen()` subscription, the same way `onModuleStatus`/
+// `onLogLine`/`onStats` above already work. So these are separate payload
+// interfaces + separate listeners in api.ts, not a union type; the event
+// *names* and payload *shapes* still match the spec exactly (including
+// `pool_size` staying snake_case — that's the literal wire format the
+// Rust side emits via `serde_json::json!`, not a struct with its own
+// camelCase rename).
+
+export type HydraMode = "auto" | "manual";
+
+export interface ActiveStrategyInfo {
+  id: string;
+  name: string;
+  score: number;
+  lastTestedAt: number | null;
+}
+
+export interface HistoryEntry {
+  id: number;
+  strategyId: string;
+  strategyName: string;
+  event: string;
+  detail: string | null;
+  occurredAt: number;
+}
+
+export type DiagnosticStatus = "ok" | "warn" | "fail";
+
+export interface DiagnosticEntry {
+  id: string;
+  label: string;
+  status: DiagnosticStatus;
+  message: string;
+  canFix: boolean;
+}
+
+export interface StrategySwitchedPayload {
+  name: string;
+  reason: string;
+}
+
+export interface StrategyDegradedPayload {
+  name: string;
+}
+
+export interface BenchmarkStartedPayload {
+  pool_size: number;
+}
+
+export interface BenchmarkProgressPayload {
+  tested: number;
+  total: number;
+  current: string;
+}
+
+export interface NoAlternativeFoundPayload {
+  strategy: string;
+}

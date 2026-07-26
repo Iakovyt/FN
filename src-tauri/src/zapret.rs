@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -19,6 +20,14 @@ pub struct InstallStatus {
 }
 
 const MODULE: &str = "zapret";
+const BUNDLED_VERSION_FILE: &str = ".fn-bundled-version";
+const UPDATE_IN_PROGRESS_FILE: &str = ".fn-update-in-progress";
+const ACTIVE_PAYLOADS: &[&str] = &["ACTIVE_DISCORD_UDP.bin", "ACTIVE_GAME_UDP.bin"];
+const USER_LISTS: &[&str] = &[
+    "ipset-exclude-user.txt",
+    "list-general-user.txt",
+    "list-exclude-user.txt",
+];
 
 // ---- Path resolution ----------------------------------------------------
 
@@ -49,6 +58,20 @@ fn push_unique(roots: &mut Vec<PathBuf>, root: PathBuf) {
     }
 }
 
+fn same_path(left: &Path, right: &Path) -> bool {
+    let left = std::fs::canonicalize(left).unwrap_or_else(|_| left.to_path_buf());
+    let right = std::fs::canonicalize(right).unwrap_or_else(|_| right.to_path_buf());
+    #[cfg(windows)]
+    {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        left == right
+    }
+}
+
 fn packaged_root(app: &AppHandle) -> Option<PathBuf> {
     app.path()
         .resource_dir()
@@ -64,6 +87,156 @@ fn winws_in(root: &Path) -> Option<PathBuf> {
         }
     }
     None
+}
+
+fn bundle_version(root: &Path) -> Option<String> {
+    std::fs::read_to_string(root.join(BUNDLED_VERSION_FILE))
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn service_version(root: &Path) -> Option<String> {
+    let contents = std::fs::read_to_string(root.join("service.bat")).ok()?;
+    const PREFIX: &str = "set \"local_version=";
+    contents.lines().find_map(|line| {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        if !lower.starts_with(PREFIX) || !line.ends_with('"') {
+            return None;
+        }
+        let version = line[PREFIX.len()..line.len() - 1].trim();
+        (!version.is_empty()).then(|| version.to_string())
+    })
+}
+
+fn numeric_version(value: &str) -> Vec<u64> {
+    let mut parts = Vec::new();
+    let mut digits = String::new();
+    for ch in value.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+        } else if !digits.is_empty() {
+            parts.push(digits.parse().unwrap_or(0));
+            digits.clear();
+        }
+    }
+    if !digits.is_empty() {
+        parts.push(digits.parse().unwrap_or(0));
+    }
+    parts
+}
+
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    let candidate = numeric_version(candidate);
+    let current = numeric_version(current);
+    let len = candidate.len().max(current.len());
+    for index in 0..len {
+        let left = candidate.get(index).copied().unwrap_or(0);
+        let right = current.get(index).copied().unwrap_or(0);
+        if left != right {
+            return left > right;
+        }
+    }
+    false
+}
+
+fn installed_version(root: &Path) -> Option<String> {
+    match (bundle_version(root), service_version(root)) {
+        (Some(marker), Some(service)) if version_is_newer(&service, &marker) => Some(service),
+        (Some(marker), _) => Some(marker),
+        (None, service) => service,
+    }
+}
+
+fn release_refresh_needed(candidate: &str, installed: Option<&str>) -> bool {
+    installed
+        .map(|current| version_is_newer(candidate, current))
+        .unwrap_or(true)
+}
+
+fn pending_version(root: &Path) -> Option<String> {
+    std::fs::read_to_string(root.join(UPDATE_IN_PROGRESS_FILE))
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn destination_refresh_needed(candidate: &str, destination: &Path) -> bool {
+    if winws_in(destination).is_none() {
+        return true;
+    }
+    let installed = installed_version(destination);
+    if installed
+        .as_deref()
+        .is_some_and(|current| version_is_newer(current, candidate))
+    {
+        return false;
+    }
+    if let Some(pending) = pending_version(destination) {
+        return !version_is_newer(&pending, candidate);
+    }
+    release_refresh_needed(candidate, installed.as_deref())
+}
+
+fn read_optional(path: &Path) -> AppResult<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn packaged_refresh_needed(source: &Path, destination: &Path) -> bool {
+    let Some(packaged) = bundle_version(source) else {
+        return false;
+    };
+    destination_refresh_needed(&packaged, destination)
+}
+
+fn copy_packaged_dir(
+    source: &Path,
+    destination: &Path,
+    relative: &Path,
+    preserved_payloads: &[(&str, Vec<u8>)],
+) -> AppResult<()> {
+    std::fs::create_dir_all(destination)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let source_path = entry.path();
+        let destination_path = destination.join(&name);
+        let child_relative = relative.join(&name);
+        if source_path.is_dir() {
+            copy_packaged_dir(
+                &source_path,
+                &destination_path,
+                &child_relative,
+                preserved_payloads,
+            )?;
+            continue;
+        }
+
+        if child_relative == Path::new(BUNDLED_VERSION_FILE) {
+            continue;
+        }
+        if relative == Path::new("lists")
+            && USER_LISTS
+                .iter()
+                .any(|protected| name == std::ffi::OsStr::new(protected))
+        {
+            continue;
+        }
+        if relative == Path::new("bin")
+            && preserved_payloads
+                .iter()
+                .any(|(protected, _)| name == std::ffi::OsStr::new(protected))
+        {
+            continue;
+        }
+        std::fs::copy(source_path, destination_path)?;
+    }
+    Ok(())
 }
 
 /// The install target when nothing is present yet: `%APPDATA%\FN\zapret`.
@@ -113,39 +286,165 @@ pub fn is_installed(app: &AppHandle) -> bool {
     candidate_roots(app).iter().any(|r| winws_in(r).is_some())
 }
 
+fn merge_packaged_bundle(source: &Path, destination: &Path) -> AppResult<()> {
+    let next_version = bundle_version(source)
+        .ok_or_else(|| AppError::Msg("Zapret bundle version marker is missing".into()))?;
+    let had_runtime = winws_in(destination).is_some();
+    let update_checks_were_disabled = had_runtime
+        && !destination
+            .join("utils")
+            .join("check_updates.enabled")
+            .is_file();
+    let preserved_payloads: Vec<(&str, Vec<u8>)> = ACTIVE_PAYLOADS
+        .iter()
+        .map(|name| {
+            read_optional(&destination.join("bin").join(name))
+                .map(|bytes| bytes.map(|bytes| (*name, bytes)))
+        })
+        .collect::<AppResult<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+
+    if had_runtime && bundle_version(destination).is_none() {
+        migrate_legacy_user_domains(source, destination)?;
+    }
+
+    let preserved_user_lists: Vec<(&str, Option<Vec<u8>>)> = USER_LISTS
+        .iter()
+        .map(|name| {
+            read_optional(&destination.join("lists").join(name)).map(|bytes| (*name, bytes))
+        })
+        .collect::<AppResult<Vec<_>>>()?;
+
+    std::fs::create_dir_all(destination)?;
+    std::fs::write(destination.join(UPDATE_IN_PROGRESS_FILE), &next_version)?;
+    copy_packaged_dir(source, destination, Path::new(""), &preserved_payloads)?;
+
+    for (name, bytes) in preserved_payloads {
+        std::fs::write(destination.join("bin").join(name), bytes)?;
+    }
+    for (name, contents) in preserved_user_lists {
+        let path = destination.join("lists").join(name);
+        match contents {
+            Some(bytes) => std::fs::write(path, bytes)?,
+            None if path.is_file() => std::fs::remove_file(path)?,
+            None => {}
+        }
+    }
+    if update_checks_were_disabled {
+        let flag = destination.join("utils").join("check_updates.enabled");
+        if flag.exists() {
+            std::fs::remove_file(flag)?;
+        }
+    }
+
+    let paths = ZapretPaths {
+        root: destination.to_path_buf(),
+        bin: destination.join("bin"),
+        lists: pick_lists_dir(&destination.to_path_buf()),
+    };
+    ensure_user_lists(&paths)?;
+    std::fs::write(destination.join(BUNDLED_VERSION_FILE), next_version)?;
+    std::fs::remove_file(destination.join(UPDATE_IN_PROGRESS_FILE))?;
+    Ok(())
+}
+
+fn migrate_legacy_user_domains(source: &Path, destination: &Path) -> AppResult<()> {
+    let legacy_path = destination.join("lists").join("list-general.txt");
+    if !legacy_path.is_file() {
+        return Ok(());
+    }
+
+    let upstream =
+        std::fs::read_to_string(source.join("lists").join("list-general.txt")).unwrap_or_default();
+    let user_path = destination.join("lists").join("list-general-user.txt");
+    let user = std::fs::read_to_string(&user_path).unwrap_or_default();
+    let mut known: HashSet<String> = upstream
+        .lines()
+        .chain(user.lines())
+        .map(|line| line.trim().to_ascii_lowercase())
+        .collect();
+    let legacy = std::fs::read_to_string(legacy_path)?;
+    let mut additions = Vec::new();
+    for line in legacy.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if known.insert(line.to_ascii_lowercase()) {
+            additions.push(line.to_string());
+        }
+    }
+    if additions.is_empty() {
+        return Ok(());
+    }
+
+    std::fs::create_dir_all(user_path.parent().unwrap_or(destination))?;
+    use std::io::Write;
+    let mut output = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&user_path)?;
+    if !user.is_empty() && !user.ends_with('\n') {
+        writeln!(output)?;
+    }
+    for domain in additions {
+        writeln!(output, "{domain}")?;
+    }
+    Ok(())
+}
+
 // ---- Install / bootstrap ------------------------------------------------
 
 pub async fn ensure_installed(app: &AppHandle) -> AppResult<InstallStatus> {
-    if configured_root(app).is_some_and(|root| winws_in(&root).is_some()) {
+    let state = app.state::<AppState>();
+    let _update_guard = state.zapret_update.lock().await;
+    ensure_installed_locked(app).await
+}
+
+async fn ensure_installed_locked(app: &AppHandle) -> AppResult<InstallStatus> {
+    let destination = install_root(app)?;
+    if configured_root(app)
+        .filter(|root| !same_path(root, &destination))
+        .is_some_and(|root| winws_in(&root).is_some())
+    {
         return Ok(InstallStatus {
             installed: true,
             stage: "выбранная папка готова".into(),
         });
     }
-    let destination = install_root(app)?;
+
+    if let Some(source) = packaged_root(app) {
+        let packaged_version = bundle_version(&source);
+        if packaged_refresh_needed(&source, &destination) {
+            proc::log(app, MODULE, "Обновление встроенного комплекта Запрета…");
+            let destination_clone = destination.clone();
+            tokio::task::spawn_blocking(move || merge_packaged_bundle(&source, &destination_clone))
+                .await
+                .map_err(|e| AppError::Msg(e.to_string()))??;
+        }
+
+        if winws_in(&destination).is_some() {
+            if let Some(state) = app.try_state::<AppState>() {
+                *state.zapret_tag.lock().unwrap() =
+                    installed_version(&destination).or(packaged_version.clone());
+            }
+            proc::log(app, MODULE, "Встроенный комплект Запрета готов");
+            let ready_version = installed_version(&destination).or(packaged_version);
+            return Ok(InstallStatus {
+                installed: true,
+                stage: ready_version
+                    .map(|version| format!("встроенный комплект готов ({version})"))
+                    .unwrap_or_else(|| "встроенный комплект готов".into()),
+            });
+        }
+    }
+
     if winws_in(&destination).is_some() {
         return Ok(InstallStatus {
             installed: true,
             stage: "готово".into(),
         });
-    }
-
-    if let Some(source) = packaged_root(app) {
-        proc::log(app, MODULE, "Подготовка встроенного комплекта Запрета…");
-        let destination_clone = destination.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::config::copy_dir_all(&source, &destination_clone)
-        })
-        .await
-        .map_err(|e| AppError::Msg(e.to_string()))??;
-
-        if winws_in(&destination).is_some() {
-            proc::log(app, MODULE, "Встроенный комплект Запрета готов");
-            return Ok(InstallStatus {
-                installed: true,
-                stage: "встроенный комплект готов".into(),
-            });
-        }
     }
 
     proc::log(
@@ -159,9 +458,14 @@ pub async fn ensure_installed(app: &AppHandle) -> AppResult<InstallStatus> {
     let dest = destination;
     proc::log(app, MODULE, "Распаковка…");
     let dest_clone = dest.clone();
-    tokio::task::spawn_blocking(move || github::extract_zip(&bytes, &dest_clone))
-        .await
-        .map_err(|e| AppError::Msg(e.to_string()))??;
+    let tag_for_marker = tag.clone();
+    tokio::task::spawn_blocking(move || {
+        github::extract_zip(&bytes, &dest_clone)?;
+        std::fs::write(dest_clone.join(BUNDLED_VERSION_FILE), tag_for_marker)?;
+        Ok::<(), AppError>(())
+    })
+    .await
+    .map_err(|e| AppError::Msg(e.to_string()))??;
 
     if !is_installed(app) {
         return Err(AppError::BinaryMissing("winws.exe".into()));
@@ -180,7 +484,9 @@ pub async fn ensure_installed(app: &AppHandle) -> AppResult<InstallStatus> {
 // ---- Start / stop -------------------------------------------------------
 
 pub async fn start(app: &AppHandle, strategy_id: &str) -> AppResult<()> {
-    ensure_installed(app).await?;
+    let state = app.state::<AppState>();
+    let _update_guard = state.zapret_update.lock().await;
+    ensure_installed_locked(app).await?;
     let paths = resolve_paths(app)?;
     if winws_in(&paths.root).is_none() {
         return Err(AppError::BinaryMissing("winws.exe".into()));
@@ -210,8 +516,12 @@ pub async fn start(app: &AppHandle, strategy_id: &str) -> AppResult<()> {
 pub fn stop(app: &AppHandle) {
     let state = app.state::<AppState>();
     state.zapret.lock().unwrap().stop();
+    state.hydra.lock().unwrap().stop();
+    *state.hydra_active_strategy_id.lock().unwrap() = None;
+    state.hydra_active_target_hosts.lock().unwrap().clear();
     proc::kill_image("winws.exe");
     *state.active_strategy.lock().unwrap() = None;
+    crate::tray::update_tooltip(app, None);
     proc::emit_status(app, MODULE, false);
 }
 
@@ -236,7 +546,7 @@ fn spawn_selected_strategy(
     Ok(())
 }
 
-fn ensure_user_lists(paths: &ZapretPaths) -> AppResult<()> {
+pub(crate) fn ensure_user_lists(paths: &ZapretPaths) -> AppResult<()> {
     std::fs::create_dir_all(&paths.lists)?;
     for (name, contents) in [
         ("ipset-exclude-user.txt", "203.0.113.113/32\n"),
@@ -395,18 +705,18 @@ pub async fn add_ipset_entry(app: &AppHandle, entry: &str) -> AppResult<()> {
     Ok(())
 }
 
-/// Append a user domain to the main general host list.
+/// Append a user domain to the dedicated user host list.
 pub async fn add_general_domain(app: &AppHandle, domain: &str) -> AppResult<()> {
     let paths = resolve_paths(app)?;
     ensure_user_lists(&paths)?;
-    let file = paths.lists.join("list-general.txt");
+    let file = paths.lists.join("list-general-user.txt");
 
     let existing = std::fs::read_to_string(&file).unwrap_or_default();
     if existing
         .lines()
         .any(|line| line.trim().eq_ignore_ascii_case(domain))
     {
-        proc::log(app, MODULE, format!("{domain} уже в list-general.txt"));
+        proc::log(app, MODULE, format!("{domain} уже в list-general-user.txt"));
         return Ok(());
     }
 
@@ -419,7 +729,7 @@ pub async fn add_general_domain(app: &AppHandle, domain: &str) -> AppResult<()> 
         writeln!(output)?;
     }
     writeln!(output, "{domain}")?;
-    proc::log(app, MODULE, format!("list-general.txt += {domain}"));
+    proc::log(app, MODULE, format!("list-general-user.txt += {domain}"));
 
     if app.state::<AppState>().zapret_running() {
         let active = app
@@ -440,7 +750,7 @@ pub async fn add_general_domain(app: &AppHandle, domain: &str) -> AppResult<()> 
         spawn_selected_strategy(app, &paths, &active, gaming)?;
         confirm_started(app).await?;
         proc::emit_status(app, MODULE, true);
-        proc::log(app, MODULE, "list-general.txt применён");
+        proc::log(app, MODULE, "list-general-user.txt применён");
     }
     Ok(())
 }
@@ -450,11 +760,19 @@ pub async fn add_general_domain(app: &AppHandle, domain: &str) -> AppResult<()> 
 /// Re-download the release if a newer tag is available. Returns true if updated.
 pub async fn update_lists(app: &AppHandle) -> AppResult<bool> {
     let (latest, bytes) = github::download_latest_zapret().await?;
-    let current = app
-        .try_state::<AppState>()
-        .and_then(|s| s.zapret_tag.lock().unwrap().clone());
+    let state = app.state::<AppState>();
+    let _update_guard = state.zapret_update.lock().await;
+    let dest = install_root(app)?;
+    if configured_root(app).is_some_and(|root| !same_path(&root, &dest)) {
+        return Ok(false);
+    }
+    if state.zapret_running() || state.hydra_running() {
+        return Ok(false);
+    }
+    let current = installed_version(&dest).or_else(|| state.zapret_tag.lock().unwrap().clone());
 
-    if current.as_deref() == Some(latest.as_str()) {
+    if !destination_refresh_needed(&latest, &dest) {
+        *state.zapret_tag.lock().unwrap() = current;
         return Ok(false);
     }
 
@@ -464,11 +782,29 @@ pub async fn update_lists(app: &AppHandle) -> AppResult<bool> {
         format!("Доступно обновление списков: {latest}"),
     );
     let tag = latest;
-    let dest = install_root(app)?;
-    let dest_clone = dest.clone();
-    tokio::task::spawn_blocking(move || github::extract_zip(&bytes, &dest_clone))
-        .await
-        .map_err(|e| AppError::Msg(e.to_string()))??;
+    let tag_for_bundle = tag.clone();
+    tokio::task::spawn_blocking(move || {
+        let unique = format!(
+            "fn-zapret-update-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0)
+        );
+        let extracted = std::env::temp_dir().join(unique);
+        let result = (|| {
+            github::extract_zip(&bytes, &extracted)?;
+            std::fs::write(extracted.join(BUNDLED_VERSION_FILE), &tag_for_bundle)?;
+            merge_packaged_bundle(&extracted, &dest)
+        })();
+        if extracted.exists() {
+            let _ = std::fs::remove_dir_all(&extracted);
+        }
+        result
+    })
+    .await
+    .map_err(|e| AppError::Msg(e.to_string()))??;
 
     if let Some(state) = app.try_state::<AppState>() {
         *state.zapret_tag.lock().unwrap() = Some(tag);
@@ -481,17 +817,20 @@ pub async fn update_lists(app: &AppHandle) -> AppResult<bool> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn missing_user_lists_are_created_before_launch() {
-        let unique = format!(
-            "fn-zapret-user-lists-{}-{}",
+    fn temp_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "fn-zapret-{label}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        );
-        let root = std::env::temp_dir().join(unique);
+        ))
+    }
+
+    #[test]
+    fn missing_user_lists_are_created_before_launch() {
+        let root = temp_root("user-lists");
         let paths = ZapretPaths {
             bin: root.join("bin"),
             lists: root.join("lists"),
@@ -507,6 +846,207 @@ mod tests {
         ] {
             assert!(paths.lists.join(name).is_file(), "missing {name}");
         }
+        std::fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn numeric_release_comparison_handles_the_legacy_suffix() {
+        assert!(version_is_newer("1.10.0", "1.9.9d"));
+        assert!(version_is_newer("v1.10.1", "1.10.0"));
+        assert!(!version_is_newer("1.10.0", "1.10.0"));
+        assert!(!version_is_newer("1.9.9d", "1.10.0"));
+        assert!(release_refresh_needed("1.10.0", None));
+        assert!(release_refresh_needed("1.10.0", Some("1.9.9d")));
+        assert!(!release_refresh_needed("1.10.0", Some("1.10.0")));
+        assert!(!release_refresh_needed("1.10.0", Some("1.11.0")));
+    }
+
+    #[test]
+    fn markerless_newer_runtime_is_not_downgraded() {
+        let root = temp_root("no-downgrade");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        std::fs::create_dir_all(source.join("bin")).unwrap();
+        std::fs::create_dir_all(destination.join("bin")).unwrap();
+        std::fs::write(source.join(BUNDLED_VERSION_FILE), "1.10.0").unwrap();
+        std::fs::write(source.join("bin").join("winws.exe"), b"packaged").unwrap();
+        std::fs::write(destination.join("bin").join("winws.exe"), b"newer").unwrap();
+        std::fs::write(
+            destination.join("service.bat"),
+            "set \"LOCAL_VERSION=1.11.0\"\r\n",
+        )
+        .unwrap();
+
+        assert_eq!(installed_version(&destination).as_deref(), Some("1.11.0"));
+        assert!(!packaged_refresh_needed(&source, &destination));
+
+        std::fs::write(
+            destination.join("service.bat"),
+            "set \"LOCAL_VERSION=1.9.9d\"\r\n",
+        )
+        .unwrap();
+        assert!(packaged_refresh_needed(&source, &destination));
+
+        std::fs::write(destination.join(BUNDLED_VERSION_FILE), "1.10.0").unwrap();
+        std::fs::write(destination.join(UPDATE_IN_PROGRESS_FILE), "1.10.0").unwrap();
+        assert!(packaged_refresh_needed(&source, &destination));
+
+        std::fs::write(
+            destination.join("service.bat"),
+            "set \"LOCAL_VERSION=1.11.0\"\r\n",
+        )
+        .unwrap();
+        assert!(!packaged_refresh_needed(&source, &destination));
+
+        std::fs::write(destination.join(UPDATE_IN_PROGRESS_FILE), "1.11.0").unwrap();
+        assert!(!destination_refresh_needed("1.10.0", &destination));
+        assert!(destination_refresh_needed("1.11.0", &destination));
+
+        std::fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn clean_install_ignores_bundled_user_list_placeholders() {
+        let root = temp_root("clean-user-lists");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        std::fs::create_dir_all(source.join("bin")).unwrap();
+        std::fs::create_dir_all(source.join("lists")).unwrap();
+        std::fs::write(source.join(BUNDLED_VERSION_FILE), "1.10.0").unwrap();
+        std::fs::write(source.join("bin").join("winws.exe"), b"packaged").unwrap();
+        for name in USER_LISTS {
+            std::fs::write(source.join("lists").join(name), b"bundled placeholder\n").unwrap();
+        }
+
+        merge_packaged_bundle(&source, &destination).unwrap();
+
+        for name in USER_LISTS {
+            let contents = std::fs::read_to_string(destination.join("lists").join(name)).unwrap();
+            assert_ne!(contents, "bundled placeholder\n", "{name} was copied");
+        }
+
+        std::fs::remove_dir_all(root).expect("cleanup test directory");
+    }
+
+    #[test]
+    fn packaged_upgrade_preserves_user_state_and_migrates_legacy_domains() {
+        let root = temp_root("merge");
+        let source = root.join("source");
+        let destination = root.join("destination");
+        for directory in [
+            source.join("bin"),
+            source.join("lists"),
+            source.join("utils"),
+            destination.join("bin"),
+            destination.join("lists"),
+            destination.join("utils"),
+        ] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+
+        std::fs::write(source.join(BUNDLED_VERSION_FILE), "1.10.0").unwrap();
+        std::fs::write(source.join("bin").join("winws.exe"), b"new winws").unwrap();
+        std::fs::write(
+            source.join("bin").join("ACTIVE_DISCORD_UDP.bin"),
+            b"new discord",
+        )
+        .unwrap();
+        std::fs::write(source.join("bin").join("ACTIVE_GAME_UDP.bin"), b"new game").unwrap();
+        std::fs::write(
+            source.join("lists").join("list-general.txt"),
+            "official.example\n",
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("lists").join("ipset-exclude-user.txt"),
+            "bundled ipset placeholder\n",
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("lists").join("list-general-user.txt"),
+            "bundled general placeholder\n",
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("lists").join("list-exclude-user.txt"),
+            "bundled exclude placeholder\n",
+        )
+        .unwrap();
+        std::fs::write(
+            source.join("utils").join("check_updates.enabled"),
+            "enabled",
+        )
+        .unwrap();
+
+        std::fs::write(destination.join("bin").join("winws.exe"), b"old winws").unwrap();
+        std::fs::write(
+            destination.join("bin").join("ACTIVE_DISCORD_UDP.bin"),
+            b"custom discord",
+        )
+        .unwrap();
+        std::fs::write(
+            destination.join("lists").join("list-general.txt"),
+            "official.example\nuser-added.example\n",
+        )
+        .unwrap();
+        std::fs::write(
+            destination.join("lists").join("list-general-user.txt"),
+            "existing-user.example\n",
+        )
+        .unwrap();
+        std::fs::write(
+            destination.join("lists").join("ipset-exclude-user.txt"),
+            "198.51.100.42/32\n",
+        )
+        .unwrap();
+        std::fs::write(
+            destination.join("lists").join("list-exclude-user.txt"),
+            "excluded-user.example\n",
+        )
+        .unwrap();
+
+        merge_packaged_bundle(&source, &destination).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(destination.join(BUNDLED_VERSION_FILE)).unwrap(),
+            "1.10.0"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("bin").join("winws.exe")).unwrap(),
+            b"new winws"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("bin").join("ACTIVE_DISCORD_UDP.bin")).unwrap(),
+            b"custom discord"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("bin").join("ACTIVE_GAME_UDP.bin")).unwrap(),
+            b"new game"
+        );
+        assert!(!destination
+            .join("utils")
+            .join("check_updates.enabled")
+            .exists());
+
+        let user = std::fs::read_to_string(destination.join("lists").join("list-general-user.txt"))
+            .unwrap();
+        assert!(user.lines().any(|line| line == "existing-user.example"));
+        assert!(user.lines().any(|line| line == "user-added.example"));
+        assert!(!user.lines().any(|line| line == "official.example"));
+        assert!(!user
+            .lines()
+            .any(|line| line == "bundled general placeholder"));
+        assert_eq!(
+            std::fs::read_to_string(destination.join("lists").join("ipset-exclude-user.txt"),)
+                .unwrap(),
+            "198.51.100.42/32\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(destination.join("lists").join("list-exclude-user.txt"))
+                .unwrap(),
+            "excluded-user.example\n"
+        );
+
         std::fs::remove_dir_all(root).expect("cleanup test directory");
     }
 }

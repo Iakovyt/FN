@@ -21,6 +21,8 @@ FN_*_GitHub_Source.zip
 *.msi
 
 # Misc
+__pycache__/
+*.py[cod]
 *.log
 .DS_Store
 Thumbs.db

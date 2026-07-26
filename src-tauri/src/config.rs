@@ -49,11 +49,47 @@ impl Default for TgwsConfig {
     }
 }
 
+/// `Auto`: Hydra's background triggers (first-run, network-change,
+/// health-check degradation) may rescan and switch strategies on their
+/// own. `Manual`: those triggers stay quiet — the user is driving via the
+/// classic zapret UI or has asked Hydra to hold still — but the watchdog
+/// still keeps whatever Hydra last activated alive (that's process
+/// supervision, not strategy selection, so it isn't gated by mode) and a
+/// user-initiated `trigger_rescan` still always runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Auto,
+    Manual,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HydraConfig {
+    /// How often the health-check loop probes the active strategy.
+    /// Exposed here (rather than a bare constant) because the task spec
+    /// calls this out as user-configurable — Stage 4 wires up an actual
+    /// setter; until then it's editable by hand in config.json.
+    pub healthcheck_interval_secs: u64,
+    pub mode: Mode,
+}
+
+impl Default for HydraConfig {
+    fn default() -> Self {
+        Self {
+            healthcheck_interval_secs: 180,
+            mode: Mode::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
     pub zapret: ZapretConfig,
     pub tgws: TgwsConfig,
+    pub hydra: HydraConfig,
 }
 
 /// Root data directory for FN: `%APPDATA%\FN`.

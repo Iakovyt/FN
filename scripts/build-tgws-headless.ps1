@@ -25,6 +25,7 @@ if (!$python) {
 $workRoot = Join-Path $projectRoot ".build\tgws-headless"
 $venvRoot = Join-Path $workRoot "venv"
 $venvPython = Join-Path $venvRoot "Scripts\python.exe"
+$buildPython = $venvPython
 $archive = Join-Path $workRoot "source.zip"
 $sourceRoot = Join-Path $workRoot "source"
 $vendoredSource = Join-Path $projectRoot "src-tauri\resources\tgws\source"
@@ -36,12 +37,23 @@ $sourceUrl = "https://sourceforge.net/projects/tg-ws-proxy.mirror/files/v1.8.1/s
 New-Item -ItemType Directory -Force $workRoot | Out-Null
 if (!(Test-Path $venvPython)) {
   & $python.Source @pythonArgs -m venv $venvRoot
-  if ($LASTEXITCODE -ne 0) {
-    throw "Failed to create the Python build environment"
+  if ($LASTEXITCODE -ne 0 -or !(Test-Path $venvPython)) {
+    # The embeddable CPython distribution does not ship the venv module.
+    # It is still a valid isolated build runtime when pip is available.
+    & $python.Source @pythonArgs -m pip --version | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+      throw "Failed to create the Python build environment"
+    }
+    Write-Warning "Python venv is unavailable; using the selected isolated runtime directly"
+    $buildPython = $python.Source
   }
 }
 
-& $venvPython -m pip install --disable-pip-version-check "pyinstaller==6.16.0" "cryptography==46.0.5"
+& $buildPython -m pip install --disable-pip-version-check `
+  "pyinstaller==6.16.0" `
+  "cryptography==46.0.5" `
+  "pywin32-ctypes==0.2.3" `
+  "setuptools==80.9.0"
 if ($LASTEXITCODE -ne 0) {
   throw "Failed to install TGWS build dependencies"
 }
@@ -73,7 +85,7 @@ else {
 $wrapper = Join-Path $PSScriptRoot "tgws_headless.py"
 
 New-Item -ItemType Directory -Force $distRoot, $buildRoot, $specRoot | Out-Null
-& $venvPython -m PyInstaller `
+& $buildPython -m PyInstaller `
   --noconfirm `
   --clean `
   --onefile `

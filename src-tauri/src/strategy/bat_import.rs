@@ -6,8 +6,12 @@
 //! -- --ignored --nocapture`) whenever the bundled zapret `.bat` files are
 //! upgraded.
 //!
-//! Every flag handled here is one actually observed across all 20 bundled
-//! `general*.bat` files (checked by hand). Anything unrecognized is a hard
+//! Every flag handled here is one actually observed across the stable bundled
+//! `general*.bat` files (checked by hand). The upstream `general (EXP).bat`
+//! strategy is intentionally excluded from the Hydra snapshot because its
+//! first leg has no explicit TCP/UDP filter and cannot be represented by the
+//! current schema without changing its semantics. It remains available in
+//! FN's regular BAT strategy picker. Anything else unrecognized is a hard
 //! error rather than a silent drop, so a future zapret update that adds new
 //! flags fails the importer loudly instead of quietly losing data.
 
@@ -327,7 +331,8 @@ mod generator {
                 let name = path.file_name()?.to_str()?.to_string();
                 let is_general_bat = name.to_ascii_lowercase().starts_with("general")
                     && name.to_ascii_lowercase().ends_with(".bat");
-                is_general_bat.then_some(name)
+                let is_experimental = name.eq_ignore_ascii_case("general (EXP).bat");
+                (is_general_bat && !is_experimental).then_some(name)
             })
             .collect();
         names.sort();

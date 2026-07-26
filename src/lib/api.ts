@@ -5,13 +5,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
+  ActiveStrategyInfo,
   AppConfig,
+  BenchmarkProgressPayload,
+  BenchmarkStartedPayload,
+  DiagnosticEntry,
   FolderSelection,
+  HistoryEntry,
+  HydraMode,
   InstallStatus,
   LogLine,
   ModuleStatus,
+  NoAlternativeFoundPayload,
   Stats,
+  StrategyDegradedPayload,
   StrategyInfo,
+  StrategySwitchedPayload,
   ToastPayload,
 } from "./types";
 
@@ -78,6 +87,25 @@ export const getStats = () => invoke<Stats>("get_stats");
 export const getLogs = (module: string) =>
   invoke<string[]>("get_logs", { module });
 
+// ---- Hydra ----------------------------------------------------------------
+
+export const getActiveStrategy = () =>
+  invoke<ActiveStrategyInfo | null>("get_active_strategy");
+
+export const triggerRescan = () => invoke<void>("trigger_rescan");
+
+export const setHydraMode = (mode: HydraMode) =>
+  invoke<void>("set_mode", { mode });
+
+export const getDiagnostics = () =>
+  invoke<DiagnosticEntry[]>("get_diagnostics");
+
+export const runDiagnosticFix = (id: string) =>
+  invoke<void>("run_diagnostic_fix", { id });
+
+export const getStrategyHistory = (limit: number) =>
+  invoke<HistoryEntry[]>("get_strategy_history", { limit });
+
 // ---- Events -------------------------------------------------------------
 
 export const onModuleStatus = (cb: (s: ModuleStatus) => void): Promise<UnlistenFn> =>
@@ -91,3 +119,39 @@ export const onStats = (cb: (s: Stats) => void): Promise<UnlistenFn> =>
 
 export const onToast = (cb: (t: ToastPayload) => void): Promise<UnlistenFn> =>
   listen<ToastPayload>("toast", (e) => cb(e.payload));
+
+// ---- Hydra events ---------------------------------------------------------
+
+export const onStrategySwitched = (
+  cb: (p: StrategySwitchedPayload) => void,
+): Promise<UnlistenFn> =>
+  listen<StrategySwitchedPayload>("strategy_switched", (e) => cb(e.payload));
+
+export const onStrategyDegraded = (
+  cb: (p: StrategyDegradedPayload) => void,
+): Promise<UnlistenFn> =>
+  listen<StrategyDegradedPayload>("strategy_degraded", (e) => cb(e.payload));
+
+export const onBenchmarkStarted = (
+  cb: (p: BenchmarkStartedPayload) => void,
+): Promise<UnlistenFn> =>
+  listen<BenchmarkStartedPayload>("benchmark_started", (e) => cb(e.payload));
+
+export const onBenchmarkProgress = (
+  cb: (p: BenchmarkProgressPayload) => void,
+): Promise<UnlistenFn> =>
+  listen<BenchmarkProgressPayload>("benchmark_progress", (e) => cb(e.payload));
+
+export const onBenchmarkExhausted = (cb: () => void): Promise<UnlistenFn> =>
+  listen("benchmark_exhausted", () => cb());
+
+export const onNoAlternativeFound = (
+  cb: (p: NoAlternativeFoundPayload) => void,
+): Promise<UnlistenFn> =>
+  listen<NoAlternativeFoundPayload>("no_alternative_found", (e) => cb(e.payload));
+
+/** Fired by the tray's "История переключений" item — there's no separate
+ * history window (this app has a single small popup window), so the tray
+ * asks the main window to show itself and expand the panel instead. */
+export const onOpenHistoryRequest = (cb: () => void): Promise<UnlistenFn> =>
+  listen("open-history-request", () => cb());

@@ -1,8 +1,12 @@
 !macro FN_STOP_RUNNING_PROCESSES
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM fn-app.exe'
+  Pop $R9
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM winws.exe'
+  Pop $R9
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM TgWsProxy_headless.exe'
+  Pop $R9
   nsExec::ExecToLog '"$SYSDIR\taskkill.exe" /F /T /IM TgWsProxy_windows.exe'
+  Pop $R9
   Sleep 500
 !macroend
 
@@ -25,25 +29,11 @@
     Abort
 
   vc_runtime_ready:
-  DetailPrint "Preparing FN components..."
-  CreateDirectory "$APPDATA\FN\tgws"
-  CopyFiles /SILENT "$INSTDIR\resources\tgws\TgWsProxy_headless.exe" "$APPDATA\FN\tgws\TgWsProxy_headless.exe"
-  IfFileExists "$APPDATA\FN\tgws\TgWsProxy_headless.exe" tgws_component_ready 0
-    MessageBox MB_ICONSTOP "FN could not prepare the TGWS component."
-    Abort
-
-  tgws_component_ready:
-  IfFileExists "$APPDATA\FN\zapret\bin\winws.exe" fn_components_ready 0
-  CreateDirectory "$APPDATA\FN\zapret"
-  nsExec::ExecToLog '"$SYSDIR\xcopy.exe" "$INSTDIR\resources\zapret\*" "$APPDATA\FN\zapret" /E /I /H /Y /Q'
-  IfFileExists "$APPDATA\FN\zapret\bin\winws.exe" fn_components_ready 0
-    MessageBox MB_ICONSTOP "FN could not prepare the Zapret/WinDivert component."
-    Abort
-
-  fn_components_ready:
+  DetailPrint "FN offline components are ready for per-user initialization."
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro FN_STOP_RUNNING_PROCESSES
   nsExec::ExecToLog '"$SYSDIR\schtasks.exe" /Delete /TN "FN Autostart" /F'
+  Pop $R9
 !macroend

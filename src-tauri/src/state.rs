@@ -62,6 +62,9 @@ impl LogRing {
 /// through `AppHandle::state()`.
 pub struct AppState {
     pub config: Mutex<AppConfig>,
+    /// Serializes installation/update work so startup, the UI bootstrap, and
+    /// Hydra never observe a partially refreshed Zapret runtime.
+    pub zapret_update: tokio::sync::Mutex<()>,
     pub zapret: Mutex<ProcHandle>,
     pub tgws: Mutex<ProcHandle>,
     pub zapret_log: LogRing,
@@ -83,12 +86,17 @@ pub struct AppState {
     /// (`zapret_stop`, `set_gaming_mode`, ...) over the same handle.
     pub hydra: Mutex<ProcHandle>,
     pub hydra_active_strategy_id: Mutex<Option<String>>,
+    /// The `target_hosts` last used to activate `hydra_active_strategy_id`,
+    /// so the watchdog can rebuild identical args after a crash without
+    /// guessing (see `bypass::watchdog`).
+    pub hydra_active_target_hosts: Mutex<Vec<String>>,
 }
 
 impl AppState {
     pub fn new(config: AppConfig, db: Option<Db>) -> Self {
         Self {
             config: Mutex::new(config),
+            zapret_update: tokio::sync::Mutex::new(()),
             zapret: Mutex::new(ProcHandle::default()),
             tgws: Mutex::new(ProcHandle::default()),
             zapret_log: LogRing::new(),
@@ -100,6 +108,7 @@ impl AppState {
             db,
             hydra: Mutex::new(ProcHandle::default()),
             hydra_active_strategy_id: Mutex::new(None),
+            hydra_active_target_hosts: Mutex::new(Vec::new()),
         }
     }
 
@@ -109,6 +118,10 @@ impl AppState {
 
     pub fn hydra_running(&self) -> bool {
         self.hydra.lock().unwrap().is_running()
+    }
+
+    pub fn hydra_mode(&self) -> crate::config::Mode {
+        self.config.lock().unwrap().hydra.mode
     }
 
     pub fn tgws_running(&self) -> bool {

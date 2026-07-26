@@ -1,9 +1,24 @@
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::state::AppState;
-use crate::{tgws, zapret};
+use crate::{proc, strategy, tgws, zapret};
+
+const TRAY_ID: &str = "fn-tray";
+
+/// Reflects Hydra's active strategy in the tray tooltip — called after any
+/// activation (`benchmark::activate_in_production`) and on startup once a
+/// strategy is already active. `None` clears it back to the plain app name.
+pub fn update_tooltip(app: &AppHandle, strategy_name: Option<&str>) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let tooltip = match strategy_name {
+            Some(name) => format!("FN — {name}"),
+            None => "FN".to_string(),
+        };
+        let _ = tray.set_tooltip(Some(tooltip));
+    }
+}
 
 /// Bring the main window back to the foreground.
 fn show_main(app: &AppHandle) {
@@ -18,6 +33,10 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItemBuilder::with_id("open", "Открыть").build(app)?;
     let zapret = MenuItemBuilder::with_id("toggle_zapret", "Запрет: вкл/выкл").build(app)?;
     let tgws = MenuItemBuilder::with_id("toggle_tgws", "TGWS: вкл/выкл").build(app)?;
+    let hydra_rescan =
+        MenuItemBuilder::with_id("hydra_rescan", "Пересканировать стратегии").build(app)?;
+    let hydra_history =
+        MenuItemBuilder::with_id("hydra_history", "История переключений").build(app)?;
     let quit = MenuItemBuilder::with_id("quit", "Выход").build(app)?;
 
     let menu = MenuBuilder::new(app)
@@ -26,10 +45,13 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .item(&zapret)
         .item(&tgws)
         .separator()
+        .item(&hydra_rescan)
+        .item(&hydra_history)
+        .separator()
         .item(&quit)
         .build()?;
 
-    let mut builder = TrayIconBuilder::with_id("fn-tray")
+    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .tooltip("FN")
         .menu(&menu)
         .show_menu_on_left_click(false)
@@ -62,10 +84,32 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
                     }
                 });
             }
+            "hydra_rescan" => {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    match strategy::benchmark::run_default_rescan(&app).await {
+                        Ok(s) => proc::log(
+                            &app,
+                            "zapret",
+                            format!("Hydra: активирована «{}» (ручное пересканирование)", s.name),
+                        ),
+                        Err(error) => proc::log(
+                            &app,
+                            "zapret",
+                            format!("Hydra: пересканирование не удалось: {error}"),
+                        ),
+                    }
+                });
+            }
+            "hydra_history" => {
+                show_main(app);
+                let _ = app.emit("open-history-request", ());
+            }
             "quit" => {
                 // The only real exit path: stop modules, then terminate.
                 zapret::stop(app);
                 tgws::stop(app);
+                app.state::<AppState>().hydra.lock().unwrap().stop();
                 app.exit(0);
             }
             _ => {}

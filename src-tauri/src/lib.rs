@@ -3,6 +3,7 @@ mod bypass;
 mod commands;
 mod config;
 mod db;
+mod diagnostics;
 mod error;
 mod github;
 mod network;
@@ -78,6 +79,11 @@ pub fn run() {
             spawn_stats_task(handle.clone());
             spawn_autoupdate_task(handle.clone());
             spawn_network_change_task(handle.clone());
+            bypass::watchdog::spawn(handle.clone());
+            strategy::healthcheck::spawn(
+                handle.clone(),
+                Duration::from_secs(cfg.hydra.healthcheck_interval_secs),
+            );
             spawn_bootstrap_task(handle, cfg);
 
             Ok(())
@@ -104,6 +110,12 @@ pub fn run() {
             commands::refresh_tgws_secret,
             commands::get_stats,
             commands::get_logs,
+            commands::get_active_strategy,
+            commands::trigger_rescan,
+            commands::set_mode,
+            commands::get_diagnostics,
+            commands::run_diagnostic_fix,
+            commands::get_strategy_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FN");
@@ -188,22 +200,44 @@ fn spawn_bootstrap_task(handle: tauri::AppHandle, cfg: config::AppConfig) {
         let current = handle.state::<AppState>().config.lock().unwrap().clone();
         let _ = config::save(&handle, &current);
 
-        // First-run trigger: only after the legacy zapret auto-start attempt
+        // Startup trigger: only after the legacy zapret auto-start attempt
         // above has resolved, so `zapret_running()` reflects reality instead
         // of racing it (`run_benchmark` refuses to start if zapret owns the
         // winws process already).
-        if !handle.state::<AppState>().zapret_running() {
-            let has_active = handle
-                .state::<AppState>()
-                .db
-                .as_ref()
-                .and_then(|db| db.conn.lock().ok().and_then(|conn| strategy::has_active_strategy(&conn).ok()))
-                .unwrap_or(true); // DB unavailable: don't guess, stay inert
-            if !has_active {
-                trigger_hydra_rescan(&handle).await;
-            }
+        //
+        // Runs on *every* launch, not just when no strategy is marked
+        // active yet: `AppState.hydra`/`hydra_active_strategy_id` always
+        // start empty (a fresh process has no child to inherit), so even
+        // if the DB still says some strategy `is_active`, nothing is
+        // actually running for it after a restart unless this re-picks
+        // and re-spawns one. A full rescan is the simplest correct fix —
+        // it doesn't need target_hosts persisted anywhere to "resume", and
+        // conditions may well have changed since the last session anyway.
+        if is_auto_and_idle(&handle) {
+            run_default_rescan_logged(&handle).await;
         }
     });
+}
+
+/// `Mode::Auto` and the legacy manual zapret UI isn't currently running —
+/// the shared precondition for all of Hydra's *automatic* triggers
+/// (first-run, network-change; health-check applies the same check
+/// itself before probing). Never gates the manual `trigger_rescan`
+/// command or the watchdog — see `config::Mode`'s doc comment for why.
+fn is_auto_and_idle(handle: &tauri::AppHandle) -> bool {
+    let state = handle.state::<AppState>();
+    state.hydra_mode() == config::Mode::Auto && !state.zapret_running()
+}
+
+async fn run_default_rescan_logged(handle: &tauri::AppHandle) {
+    match strategy::benchmark::run_default_rescan(handle).await {
+        Ok(strategy) => proc::log(
+            handle,
+            "zapret",
+            format!("Hydra: активирована стратегия «{}»", strategy.name),
+        ),
+        Err(error) => proc::log(handle, "zapret", format!("Hydra: автоподбор не удался: {error}")),
+    }
 }
 
 const NETWORK_POLL_INTERVAL_SECS: u64 = 20;
@@ -227,45 +261,17 @@ fn spawn_network_change_task(handle: tauri::AppHandle) {
                 .ok()
                 .flatten();
             if current != last_ip {
+                last_ip = current;
+                if !is_auto_and_idle(&handle) {
+                    continue;
+                }
                 proc::log(
                     &handle,
                     "zapret",
                     "Hydra: обнаружена смена сети, пересканирование стратегий",
                 );
-                last_ip = current;
-                trigger_hydra_rescan(&handle).await;
+                run_default_rescan_logged(&handle).await;
             }
         }
     });
-}
-
-/// Loads the current strategy pool and runs Hydra's benchmark against the
-/// default targets, logging the outcome. Shared by the first-run and
-/// network-change triggers; the manual trigger (`trigger_rescan` IPC, Stage
-/// 4) will call `strategy::benchmark::run_benchmark` the same way.
-async fn trigger_hydra_rescan(handle: &tauri::AppHandle) {
-    let state = handle.state::<AppState>();
-    let Some(db) = state.db.as_ref() else {
-        return;
-    };
-    let pool = {
-        let Ok(conn) = db.conn.lock() else {
-            return;
-        };
-        strategy::load_pool(&conn, None).unwrap_or_default()
-    };
-    if pool.is_empty() {
-        return;
-    }
-
-    match strategy::benchmark::run_benchmark(handle, &pool, strategy::benchmark::DEFAULT_TARGETS)
-        .await
-    {
-        Ok(strategy) => proc::log(
-            handle,
-            "zapret",
-            format!("Hydra: активирована стратегия «{}»", strategy.name),
-        ),
-        Err(error) => proc::log(handle, "zapret", format!("Hydra: автоподбор не удался: {error}")),
-    }
 }

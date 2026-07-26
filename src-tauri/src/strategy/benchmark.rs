@@ -154,8 +154,7 @@ pub async fn probe_udp_relay(
         .map_err(|e| ProbeError::ConnectFailed(e.to_string()))?;
 
     let mut transaction_id = [0u8; 12];
-    getrandom::fill(&mut transaction_id)
-        .map_err(|e| ProbeError::ConnectFailed(e.to_string()))?;
+    getrandom::fill(&mut transaction_id).map_err(|e| ProbeError::ConnectFailed(e.to_string()))?;
     let request = build_stun_binding_request(transaction_id);
 
     let start = Instant::now();
@@ -237,7 +236,7 @@ async fn spawn_with_hostlist(
     hostlist_file_name: &str,
 ) -> AppResult<(WinwsHandle, PathBuf)> {
     let paths = crate::zapret::resolve_paths(app)?;
-    std::fs::create_dir_all(&paths.lists)?;
+    crate::zapret::ensure_user_lists(&paths)?;
     let hostlist_path = paths.lists.join(hostlist_file_name);
     std::fs::write(&hostlist_path, target_hosts.join("\n"))?;
 
@@ -259,7 +258,12 @@ fn score_from(successes: usize, attempts: usize, latencies: &[u64]) -> f64 {
     success_rate * 0.75 + (1.0 - (avg_latency_ms / 2000.0).min(1.0)) * 0.25
 }
 
-async fn bench_one(app: &AppHandle, strategy: &Strategy, probes: &[&BenchTarget], target_hosts: &[String]) -> f64 {
+async fn bench_one(
+    app: &AppHandle,
+    strategy: &Strategy,
+    probes: &[&BenchTarget],
+    target_hosts: &[String],
+) -> f64 {
     let mut handle = match apply_strategy_isolated(app, strategy, target_hosts).await {
         Ok(h) => h,
         Err(_) => return 0.0,
@@ -307,6 +311,24 @@ fn with_db<T>(app: &AppHandle, f: impl FnOnce(&Connection) -> AppResult<T>) -> A
     f(&conn)
 }
 
+/// Loads the current strategy pool and runs `run_benchmark` against
+/// `DEFAULT_TARGETS` — the one path shared by the first-run trigger,
+/// network-change trigger, health-check's degradation handler, and the
+/// manual `trigger_rescan` IPC command (Stage 4). Unlike those callers'
+/// own mode-gating (see `AppState::hydra_mode`), this function itself
+/// always runs when called — a manual rescan request must always be
+/// honored regardless of Hydra's automatic/manual mode.
+pub async fn run_default_rescan(app: &AppHandle) -> AppResult<Strategy> {
+    crate::zapret::ensure_installed(app).await?;
+    let state = app.state::<AppState>();
+    let _runtime_guard = state.zapret_update.lock().await;
+    let pool = with_db(app, |conn| crate::strategy::load_pool(conn, None))?;
+    if pool.is_empty() {
+        return Err(AppError::Msg("Hydra: пул стратегий пуст".into()));
+    }
+    run_benchmark(app, &pool, DEFAULT_TARGETS).await
+}
+
 /// Tests `pool` sequentially against `targets`, scores each strategy
 /// (`score = success_rate * 0.75 + (1 - avg_latency_ms/2000).clamp(0,1) * 0.25`,
 /// 3 attempts per target per strategy), records every result to
@@ -339,6 +361,22 @@ pub async fn run_benchmark(
     }
     let target_hosts: Vec<String> = probes.iter().map(|t| t.host.to_string()).collect();
 
+    let previous_hydra = {
+        let state = app.state::<AppState>();
+        let mut process = state.hydra.lock().unwrap();
+        let active_id = state.hydra_active_strategy_id.lock().unwrap().take();
+        let active_targets = std::mem::take(&mut *state.hydra_active_target_hosts.lock().unwrap());
+        process.stop();
+        drop(process);
+
+        active_id.and_then(|id| {
+            pool.iter()
+                .find(|strategy| strategy.id == id)
+                .cloned()
+                .map(|strategy| (strategy, active_targets))
+        })
+    };
+
     let _ = app.emit("benchmark_started", json!({ "pool_size": pool.len() }));
 
     let mut best: Option<(Strategy, f64)> = None;
@@ -370,7 +408,12 @@ pub async fn run_benchmark(
 
     match best {
         Some((strategy, score)) if score >= MIN_VIABLE_SCORE => {
-            activate_in_production(app, &strategy, &target_hosts).await?;
+            if let Err(error) = activate_in_production(app, &strategy, &target_hosts).await {
+                if let Some((previous, previous_targets)) = previous_hydra.as_ref() {
+                    let _ = activate_in_production(app, previous, previous_targets).await;
+                }
+                return Err(error);
+            }
             let _ = with_db(app, |conn| {
                 crate::strategy::activate_strategy(conn, &strategy.id)?;
                 crate::strategy::record_history(
@@ -387,6 +430,9 @@ pub async fn run_benchmark(
             Ok(strategy)
         }
         _ => {
+            if let Some((previous, previous_targets)) = previous_hydra.as_ref() {
+                let _ = activate_in_production(app, previous, previous_targets).await;
+            }
             let _ = app.emit("benchmark_exhausted", json!({}));
             Err(AppError::NoWorkingStrategy)
         }
@@ -396,7 +442,10 @@ pub async fn run_benchmark(
 /// Spawns the winner as Hydra's own long-lived process (`AppState.hydra`,
 /// not the legacy `AppState.zapret` slot) and confirms it's still alive a
 /// moment later, mirroring `zapret::confirm_started`.
-async fn activate_in_production(
+/// Spawns `strategy` as Hydra's production process and installs it into
+/// `AppState.hydra`. `pub(crate)` (not private) because `bypass::watchdog`
+/// calls this same path to rebuild an identical process after a crash.
+pub(crate) async fn activate_in_production(
     app: &AppHandle,
     strategy: &Strategy,
     target_hosts: &[String],
@@ -421,6 +470,8 @@ async fn activate_in_production(
     let state = app.state::<AppState>();
     *state.hydra.lock().unwrap() = winws.into_inner();
     *state.hydra_active_strategy_id.lock().unwrap() = Some(strategy.id.clone());
+    *state.hydra_active_target_hosts.lock().unwrap() = target_hosts.to_vec();
+    crate::tray::update_tooltip(app, Some(&strategy.name));
     Ok(())
 }
 
@@ -432,7 +483,10 @@ mod tests {
     fn score_rewards_success_rate_and_low_latency() {
         assert_eq!(score_from(0, 0, &[]), 0.0);
         let perfect = score_from(9, 9, &[0, 0, 0]);
-        assert!((perfect - 1.0).abs() < 1e-9, "perfect run should score 1.0, got {perfect}");
+        assert!(
+            (perfect - 1.0).abs() < 1e-9,
+            "perfect run should score 1.0, got {perfect}"
+        );
 
         let half_success_high_latency = score_from(3, 6, &[2000, 2000, 2000]);
         assert!((half_success_high_latency - 0.375).abs() < 1e-9);

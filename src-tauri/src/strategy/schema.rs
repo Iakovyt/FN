@@ -255,6 +255,55 @@ pub struct BypassParams {
     pub legs: Vec<DesyncLeg>,
 }
 
+/// Frontend-facing summary of the currently active strategy — deliberately
+/// smaller than [`Strategy`] (no `params`, the UI has no use for the raw
+/// multi-leg bypass config) and, unlike `Strategy`, camelCase to match
+/// every other frontend-facing struct in this codebase (`StrategyInfo`,
+/// `Stats`, ...); `Strategy` itself stayed snake_case since it's primarily
+/// a storage/interchange format (`builtin_strategies.json`, `params_json`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveStrategyInfo {
+    pub id: String,
+    pub name: String,
+    pub score: f64,
+    pub last_tested_at: Option<i64>,
+}
+
+/// One row of `strategy_history`, joined with the strategy's name so the
+/// UI doesn't need a second round trip to label each entry.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryEntry {
+    pub id: i64,
+    pub strategy_id: String,
+    pub strategy_name: String,
+    pub event: String,
+    pub detail: Option<String>,
+    pub occurred_at: i64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticStatus {
+    Ok,
+    Warn,
+    Fail,
+}
+
+/// Stage 5 fills this in for real (`diagnostics::checks`); Stage 4 only
+/// needs the shape so `DiagnosticsPanel.svelte` and `get_diagnostics` have
+/// something to agree on ahead of time.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticEntry {
+    pub id: String,
+    pub label: String,
+    pub status: DiagnosticStatus,
+    pub message: String,
+    pub can_fix: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Strategy {
     pub id: String,

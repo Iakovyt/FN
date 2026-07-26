@@ -1,6 +1,7 @@
 pub mod bat_import;
 pub mod benchmark;
 pub mod fake_tls;
+pub mod healthcheck;
 pub mod schema;
 pub mod winws_mapper;
 
@@ -8,13 +9,15 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::db::now_secs;
 use crate::error::AppResult;
-use crate::strategy::schema::{BypassParams, Strategy, StrategySource, TargetProtocol};
+use crate::strategy::schema::{
+    ActiveStrategyInfo, BypassParams, HistoryEntry, Strategy, StrategySource, TargetProtocol,
+};
 
 /// Bump whenever `assets/builtin_strategies.json` changes so existing
 /// installs pick up the new/changed rows on next launch. See
 /// `bat_import::generator::generate_builtin_strategies_json` for how the
 /// file itself is produced.
-pub const BUILTIN_STRATEGIES_VERSION: u32 = 1;
+pub const BUILTIN_STRATEGIES_VERSION: u32 = 2;
 
 const BUILTIN_STRATEGIES_JSON: &str =
     include_str!("../../assets/builtin_strategies.json");
@@ -25,12 +28,12 @@ pub fn load_builtin_strategies() -> Vec<Strategy> {
         .expect("bundled assets/builtin_strategies.json must parse")
 }
 
-/// Insert any builtin strategies missing from the DB and bump the stored
-/// version marker, but only when `BUILTIN_STRATEGIES_VERSION` moved past
-/// what's recorded — makes this cheap to call on every startup. Existing
-/// rows (including ones the user disabled) are left untouched; strategy
-/// ids are content-addressed (see `schema::compute_id`), so re-syncing
-/// never duplicates a strategy whose params haven't changed.
+/// Replace stale builtin rows, insert the current snapshot, and bump the
+/// stored version marker when `BUILTIN_STRATEGIES_VERSION` moves forward.
+/// Community and user-created rows are never touched. Builtin ids are
+/// content-addressed (see `schema::compute_id`), so an upstream parameter
+/// change produces a new row and the obsolete builtin must be retired to
+/// avoid benchmarking both generations.
 pub fn sync_builtin_strategies(conn: &Connection) -> AppResult<usize> {
     let stored_version: u32 = crate::db::meta_get(conn, BUILTIN_VERSION_META_KEY)?
         .and_then(|v| v.parse().ok())
@@ -39,17 +42,39 @@ pub fn sync_builtin_strategies(conn: &Connection) -> AppResult<usize> {
         return Ok(0);
     }
 
+    let transaction = conn.unchecked_transaction()?;
+    let builtins = load_builtin_strategies();
+    let existing_builtin_ids = {
+        let mut stmt =
+            transaction.prepare("SELECT id FROM strategies WHERE source = 'builtin'")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut ids = Vec::new();
+        for row in rows {
+            ids.push(row?);
+        }
+        ids
+    };
+    for id in existing_builtin_ids {
+        if !builtins.iter().any(|strategy| strategy.id == id) {
+            transaction.execute(
+                "DELETE FROM strategies WHERE id = ?1 AND source = 'builtin'",
+                params![id],
+            )?;
+        }
+    }
+
     let mut inserted = 0;
-    for strategy in load_builtin_strategies() {
-        if insert_strategy_if_new(conn, &strategy)? {
+    for strategy in &builtins {
+        if insert_strategy_if_new(&transaction, strategy)? {
             inserted += 1;
         }
     }
     crate::db::meta_set(
-        conn,
+        &transaction,
         BUILTIN_VERSION_META_KEY,
         &BUILTIN_STRATEGIES_VERSION.to_string(),
     )?;
+    transaction.commit()?;
     Ok(inserted)
 }
 
@@ -132,6 +157,69 @@ pub fn get_active_strategy(conn: &Connection) -> AppResult<Option<Strategy>> {
     .map_err(Into::into)
 }
 
+/// Frontend-facing counterpart of [`get_active_strategy`] — just the
+/// fields `StatusCard.svelte` needs (id/name/score/last_tested_at), not
+/// the full `params`.
+pub fn get_active_strategy_info(conn: &Connection) -> AppResult<Option<ActiveStrategyInfo>> {
+    conn.query_row(
+        "SELECT id, name, score, last_tested_at FROM strategies WHERE is_active = 1 LIMIT 1",
+        [],
+        |row| {
+            Ok(ActiveStrategyInfo {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                score: row.get(2)?,
+                last_tested_at: row.get(3)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Most recent `strategy_history` rows first, joined with the strategy's
+/// current name.
+pub fn get_history(conn: &Connection, limit: u32) -> AppResult<Vec<HistoryEntry>> {
+    let mut stmt = conn.prepare(
+        "SELECT h.id, h.strategy_id, s.name, h.event, h.detail, h.occurred_at
+         FROM strategy_history h
+         LEFT JOIN strategies s ON s.id = h.strategy_id
+         ORDER BY h.occurred_at DESC, h.id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit], |row| {
+        Ok(HistoryEntry {
+            id: row.get(0)?,
+            strategy_id: row.get(1)?,
+            strategy_name: row
+                .get::<_, Option<String>>(2)?
+                .unwrap_or_else(|| "(удалённая стратегия)".to_string()),
+            event: row.get(3)?,
+            detail: row.get(4)?,
+            occurred_at: row.get(5)?,
+        })
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Looks a strategy up by id — used by the watchdog to rebuild a crashed
+/// process's args and by the health-check loop to resolve a name for
+/// logging/events.
+pub fn get_by_id(conn: &Connection, id: &str) -> AppResult<Option<Strategy>> {
+    conn.query_row(
+        "SELECT id, name, target, params_json, source, created_at
+         FROM strategies WHERE id = ?1",
+        params![id],
+        row_to_strategy,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
 /// All strategies in the DB, optionally filtered to one [`StrategySource`]
 /// (e.g. just the builtin pool for a first-run benchmark).
 pub fn load_pool(conn: &Connection, source: Option<StrategySource>) -> AppResult<Vec<Strategy>> {
@@ -196,6 +284,45 @@ mod tests {
     }
 
     #[test]
+    fn syncing_a_new_snapshot_retires_only_stale_builtins() {
+        let conn = migrated_conn();
+        let stale = Strategy::new(
+            "stale builtin",
+            TargetProtocol::Generic("stale".into()),
+            BypassParams::default(),
+            StrategySource::Builtin,
+            0,
+        );
+        let custom = Strategy::new(
+            "custom",
+            TargetProtocol::Generic("custom".into()),
+            BypassParams {
+                legs: vec![crate::strategy::schema::DesyncLeg::new(
+                    crate::strategy::schema::LegProto::Tcp,
+                    "1234",
+                )],
+            },
+            StrategySource::UserCustom,
+            0,
+        );
+        insert_strategy_if_new(&conn, &stale).unwrap();
+        insert_strategy_if_new(&conn, &custom).unwrap();
+        db::meta_set(
+            &conn,
+            BUILTIN_VERSION_META_KEY,
+            &(BUILTIN_STRATEGIES_VERSION - 1).to_string(),
+        )
+        .unwrap();
+
+        sync_builtin_strategies(&conn).unwrap();
+
+        assert!(get_by_id(&conn, &stale.id).unwrap().is_none());
+        assert!(get_by_id(&conn, &custom.id).unwrap().is_some());
+        let pool = load_pool(&conn, Some(StrategySource::Builtin)).unwrap();
+        assert_eq!(pool.len(), load_builtin_strategies().len());
+    }
+
+    #[test]
     fn bundled_builtin_strategies_parse() {
         // Once the generator has been run this should be non-empty; until
         // then the placeholder `[]` still parses, so this only guards
@@ -224,6 +351,56 @@ mod tests {
     fn activate_unknown_strategy_errors() {
         let conn = migrated_conn();
         assert!(activate_strategy(&conn, "does-not-exist").is_err());
+    }
+
+    #[test]
+    fn get_by_id_finds_known_and_misses_unknown() {
+        let conn = migrated_conn();
+        sync_builtin_strategies(&conn).unwrap();
+        let pool = load_pool(&conn, None).unwrap();
+
+        let found = get_by_id(&conn, &pool[0].id).unwrap().unwrap();
+        assert_eq!(found.id, pool[0].id);
+        assert!(get_by_id(&conn, "does-not-exist").unwrap().is_none());
+    }
+
+    #[test]
+    fn active_strategy_info_reflects_score_and_activation() {
+        let conn = migrated_conn();
+        sync_builtin_strategies(&conn).unwrap();
+        let pool = load_pool(&conn, None).unwrap();
+        let id = &pool[0].id;
+
+        assert!(get_active_strategy_info(&conn).unwrap().is_none());
+
+        update_score(&conn, id, 0.42).unwrap();
+        activate_strategy(&conn, id).unwrap();
+
+        let info = get_active_strategy_info(&conn).unwrap().unwrap();
+        assert_eq!(info.id, *id);
+        assert_eq!(info.name, pool[0].name);
+        assert!((info.score - 0.42).abs() < f64::EPSILON);
+        assert!(info.last_tested_at.is_some());
+    }
+
+    #[test]
+    fn history_is_most_recent_first_and_respects_limit() {
+        let conn = migrated_conn();
+        sync_builtin_strategies(&conn).unwrap();
+        let pool = load_pool(&conn, None).unwrap();
+        let id = &pool[0].id;
+
+        record_history(&conn, id, "benchmark_result", Some("score=0.10")).unwrap();
+        record_history(&conn, id, "activated", None).unwrap();
+
+        let history = get_history(&conn, 1).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].event, "activated");
+        assert_eq!(history[0].strategy_name, pool[0].name);
+
+        let full = get_history(&conn, 10).unwrap();
+        assert_eq!(full.len(), 2);
+        assert_eq!(full[1].event, "benchmark_result");
     }
 
     #[test]

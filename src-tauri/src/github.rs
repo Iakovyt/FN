@@ -7,9 +7,9 @@ use crate::error::{AppError, AppResult};
 
 pub const ZAPRET_REPO: &str = "Flowseal/zapret-discord-youtube";
 
-pub const ZAPRET_MIRROR_TAG: &str = "1.9.9d";
+pub const ZAPRET_MIRROR_TAG: &str = "1.10.0";
 
-const ZAPRET_MIRROR_URL: &str = "https://sourceforge.net/projects/flowseal.mirror/files/1.9.9d/zapret-discord-youtube-1.9.9d.zip/download";
+const ZAPRET_MIRROR_URL: &str = "https://sourceforge.net/projects/flowseal.mirror/files/1.10.0/zapret-discord-youtube-1.10.0.zip/download";
 
 const UA: &str = concat!("FN/", env!("CARGO_PKG_VERSION"));
 
