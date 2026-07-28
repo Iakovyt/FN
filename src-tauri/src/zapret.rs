@@ -484,8 +484,35 @@ async fn ensure_installed_locked(app: &AppHandle) -> AppResult<InstallStatus> {
 // ---- Start / stop -------------------------------------------------------
 
 pub async fn start(app: &AppHandle, strategy_id: &str) -> AppResult<()> {
+    start_inner(app, strategy_id, false).await
+}
+
+/// Restores the concrete strategy that was running before a failed manual
+/// Hydra scan. The scan owns its single-flight flag until restoration is
+/// complete, so this is the only start path allowed to bypass that flag.
+pub(crate) async fn restore_after_hydra_scan(
+    app: &AppHandle,
+    strategy_id: &str,
+) -> AppResult<()> {
+    start_inner(app, strategy_id, true).await
+}
+
+async fn start_inner(
+    app: &AppHandle,
+    strategy_id: &str,
+    allow_during_hydra_scan: bool,
+) -> AppResult<()> {
     let state = app.state::<AppState>();
     let _update_guard = state.zapret_update.lock().await;
+    if !allow_during_hydra_scan
+        && state
+            .hydra_scan_running
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(AppError::Msg(
+            "Hydra: дождитесь завершения ручного подбора стратегии".into(),
+        ));
+    }
     ensure_installed_locked(app).await?;
     let paths = resolve_paths(app)?;
     if winws_in(&paths.root).is_none() {
@@ -502,19 +529,25 @@ pub async fn start(app: &AppHandle, strategy_id: &str) -> AppResult<()> {
         cfg.zapret.gaming_mode
     };
 
-    if strategy_id == strategies::AUTO_ID {
-        auto_probe(app, &paths, gaming).await?;
-    } else {
-        spawn_selected_strategy(app, &paths, strategy_id, gaming)?;
-        confirm_started(app).await?;
-    }
+    spawn_selected_strategy(app, &paths, strategy_id, gaming)?;
+    let generation = state
+        .zapret_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
+    confirm_started(app).await?;
     proc::emit_status(app, MODULE, true);
-    monitor_exit(app.clone());
+    monitor_exit(app.clone(), generation);
     Ok(())
 }
 
 pub fn stop(app: &AppHandle) {
     let state = app.state::<AppState>();
+    state
+        .zapret_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    state
+        .hydra_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     state.zapret.lock().unwrap().stop();
     state.hydra.lock().unwrap().stop();
     *state.hydra_active_strategy_id.lock().unwrap() = None;
@@ -538,7 +571,7 @@ fn spawn_selected_strategy(
     };
 
     proc::log(app, MODULE, format!("Запуск стратегии «{strategy_id}»"));
-    let child = winws::spawn_child(app, MODULE, &paths.winws(), &args, &paths.root)?;
+    let child = winws::spawn_child(app, MODULE, &paths.winws(), &args, &paths.bin)?;
 
     let state = app.state::<AppState>();
     state.zapret.lock().unwrap().child = Some(child);
@@ -580,16 +613,38 @@ async fn confirm_started(app: &AppHandle) -> AppResult<()> {
     Err(AppError::Msg(format!("Запрет не запустился: {detail}")))
 }
 
-fn monitor_exit(app: AppHandle) {
+fn monitor_exit(app: AppHandle, generation: u64) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            if app.state::<AppState>().zapret_running() {
+            let state = app.state::<AppState>();
+            if state
+                .zapret_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != generation
+            {
+                break;
+            }
+            if state.zapret_running() {
                 continue;
             }
-            *app.state::<AppState>().active_strategy.lock().unwrap() = None;
+
+            // Claim this exact generation. A concurrent restart invalidates
+            // the monitor and prevents it from clearing the new process state.
+            if state
+                .zapret_generation
+                .compare_exchange(
+                    generation,
+                    generation + 1,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
             {
-                let state = app.state::<AppState>();
+                break;
+            }
+            *state.active_strategy.lock().unwrap() = None;
+            {
                 state.config.lock().unwrap().zapret.enabled = false;
                 let cfg = state.config.lock().unwrap().clone();
                 let _ = crate::config::save(&app, &cfg);
@@ -599,49 +654,6 @@ fn monitor_exit(app: AppHandle) {
             break;
         }
     });
-}
-
-/// Try each strategy in turn, keeping the first that passes the health check.
-async fn auto_probe(app: &AppHandle, paths: &ZapretPaths, gaming: bool) -> AppResult<()> {
-    proc::log(app, MODULE, "Авто-подбор стратегии…");
-    for id in strategies::PROBE_ORDER {
-        proc::log(app, MODULE, format!("Проверка «{id}»…"));
-        spawn_selected_strategy(app, paths, id, gaming)?;
-        // Give winws a moment to install its filters.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-
-        // Still alive?
-        if !app.state::<AppState>().zapret_running() {
-            proc::log(app, MODULE, format!("«{id}» завершился преждевременно"));
-            continue;
-        }
-
-        if health_check().await {
-            proc::log(app, MODULE, format!("Рабочая стратегия: «{id}»"));
-            return Ok(());
-        }
-
-        proc::log(app, MODULE, format!("«{id}» не прошла проверку"));
-        stop(app);
-    }
-    Err(AppError::NoWorkingStrategy)
-}
-
-/// Probe real connectivity through the bypass to a commonly-blocked host.
-async fn health_check() -> bool {
-    let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .build()
-    {
-        Ok(c) => c,
-        Err(_) => return false,
-    };
-    for url in ["https://discord.com", "https://www.youtube.com"] {
-        if client.head(url).send().await.is_ok() {
-            return true;
-        }
-    }
-    false
 }
 
 // ---- IPset --------------------------------------------------------------

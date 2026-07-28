@@ -27,7 +27,7 @@ export interface StrategyInfo {
   name: string;
   /** True for the low-latency "gaming" variant. */
   gaming: boolean;
-  /** The special auto-probe pseudo-strategy. */
+  /** Reserved compatibility flag; all regular picker entries are concrete. */
   auto: boolean;
 }
 
@@ -41,6 +41,12 @@ export interface Stats {
   activeModules: number;
   trafficBytesPerSec: number;
   uptimeSecs: number;
+}
+
+export interface RuntimeStatus {
+  zapretRunning: boolean;
+  tgwsRunning: boolean;
+  hydraScanRunning: boolean;
 }
 
 export type ModuleName = "zapret" | "tgws";
@@ -84,8 +90,6 @@ export interface InstallStatus {
 // Rust side emits via `serde_json::json!`, not a struct with its own
 // camelCase rename).
 
-export type HydraMode = "auto" | "manual";
-
 export interface ActiveStrategyInfo {
   id: string;
   name: string;
@@ -108,10 +112,6 @@ export interface StrategySwitchedPayload {
   reason: string;
 }
 
-export interface StrategyDegradedPayload {
-  name: string;
-}
-
 export interface BenchmarkStartedPayload {
   pool_size: number;
 }
@@ -124,8 +124,4 @@ export interface BenchmarkProgressPayload {
 
 export interface BenchmarkExhaustedPayload {
   message: string;
-}
-
-export interface NoAlternativeFoundPayload {
-  strategy: string;
 }

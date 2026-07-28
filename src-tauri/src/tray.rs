@@ -33,8 +33,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let open = MenuItemBuilder::with_id("open", "Открыть").build(app)?;
     let zapret = MenuItemBuilder::with_id("toggle_zapret", "Запрет: вкл/выкл").build(app)?;
     let tgws = MenuItemBuilder::with_id("toggle_tgws", "TGWS: вкл/выкл").build(app)?;
-    let hydra_rescan =
-        MenuItemBuilder::with_id("hydra_rescan", "Пересканировать стратегии").build(app)?;
     let quit = MenuItemBuilder::with_id("quit", "Выход").build(app)?;
 
     let menu = MenuBuilder::new(app)
@@ -42,8 +40,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .separator()
         .item(&zapret)
         .item(&tgws)
-        .separator()
-        .item(&hydra_rescan)
         .separator()
         .item(&quit)
         .build()?;
@@ -59,15 +55,30 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
                 tauri::async_runtime::spawn(async move {
                     let (running, strategy) = {
                         let state = app.state::<AppState>();
-                        let running = state.zapret_running();
+                        if state
+                            .hydra_scan_running
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            proc::log(
+                                &app,
+                                "zapret",
+                                "Hydra: дождитесь завершения ручного подбора стратегии",
+                            );
+                            return;
+                        }
+                        let running = state.zapret_running() || state.hydra_running();
                         // Bind to a local so the MutexGuard drops before `state`.
                         let strategy = state.config.lock().unwrap().zapret.strategy_id.clone();
                         (running, strategy)
                     };
                     if running {
-                        zapret::stop(&app);
+                        if let Err(error) = commands::stop_zapret_and_save(&app) {
+                            proc::log(&app, "zapret", error.to_string());
+                        }
                     } else {
-                        let _ = zapret::start(&app, &strategy).await;
+                        if let Err(error) = commands::zapret_start(app.clone(), strategy).await {
+                            proc::log(&app, "zapret", error.to_string());
+                        }
                     }
                 });
             }
@@ -81,28 +92,10 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
                     }
                 });
             }
-            "hydra_rescan" => {
-                let app = app.clone();
-                tauri::async_runtime::spawn(async move {
-                    match commands::run_hydra_rescan(&app).await {
-                        Ok(s) => proc::log(
-                            &app,
-                            "zapret",
-                            format!("Hydra: активирована «{}» (ручное пересканирование)", s.name),
-                        ),
-                        Err(error) => proc::log(
-                            &app,
-                            "zapret",
-                            format!("Hydra: пересканирование не удалось: {error}"),
-                        ),
-                    }
-                });
-            }
             "quit" => {
                 // The only real exit path: stop modules, then terminate.
                 zapret::stop(app);
                 tgws::stop(app);
-                app.state::<AppState>().hydra.lock().unwrap().stop();
                 app.exit(0);
             }
             _ => {}

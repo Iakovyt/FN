@@ -1,8 +1,6 @@
 <script lang="ts">
-  import { createEventDispatcher, onMount, onDestroy } from "svelte";
-  import type { UnlistenFn } from "@tauri-apps/api/event";
+  import { createEventDispatcher } from "svelte";
   import { Wifi, RefreshCw, AlertTriangle } from "lucide-svelte";
-  import * as api from "../api";
   import type { ActiveStrategyInfo } from "../types";
 
   export let strategy: ActiveStrategyInfo | null = null;
@@ -10,22 +8,6 @@
   export let error: string | null = null;
 
   const dispatch = createEventDispatcher<{ rescan: void }>();
-
-  let degraded = false;
-  const unlisteners: UnlistenFn[] = [];
-
-  onMount(async () => {
-    unlisteners.push(
-      await api.onStrategySwitched(() => {
-        degraded = false;
-      }),
-      await api.onStrategyDegraded(() => {
-        degraded = true;
-      }),
-    );
-  });
-
-  onDestroy(() => unlisteners.forEach((u) => u()));
 
 </script>
 
@@ -52,11 +34,6 @@
     <div class="status">
       <div class="status-row">
         <span class="name">{busy ? "Идёт автоподбор стратегии…" : `Активна стратегия: ${strategy.name}`}</span>
-        {#if degraded}
-          <span class="degraded-badge">
-            <AlertTriangle size={11} strokeWidth={2} /> деградация
-          </span>
-        {/if}
       </div>
     </div>
     {#if error}
@@ -73,7 +50,7 @@
       <span>{error} Нажмите ↻, чтобы повторить.</span>
     </div>
   {:else}
-    <div class="empty">Стратегия ещё не выбрана — идёт автоподбор...</div>
+    <div class="empty">Стратегия не выбрана — нажмите ↻ для подбора.</div>
   {/if}
 </div>
 
@@ -146,18 +123,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-  }
-  .degraded-badge {
-    flex-shrink: 0;
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    background: rgba(224, 109, 122, 0.15);
-    border: 0.5px solid rgba(224, 109, 122, 0.35);
-    color: var(--danger);
-    font-size: 10px;
-    padding: 2px 7px;
-    border-radius: 20px;
   }
   .empty {
     color: var(--fn-text-muted);

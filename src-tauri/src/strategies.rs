@@ -48,7 +48,6 @@ fn exists(p: &Path) -> Option<PathBuf> {
     }
 }
 
-pub const AUTO_ID: &str = "auto";
 pub const BATCH_PREFIX: &str = "bat:";
 
 /// The concrete strategies the auto-probe walks through, in order.
@@ -58,15 +57,6 @@ pub const PROBE_ORDER: &[&str] = &[
     "multisplit",
     "multidisorder",
 ];
-
-fn auto_strategy() -> StrategyInfo {
-    StrategyInfo {
-        id: AUTO_ID.into(),
-        name: "Авто-подбор (рекомендуется)".into(),
-        gaming: false,
-        auto: true,
-    }
-}
 
 /// Read launchable BAT strategies from the active Zapret folder.
 pub fn list_for_root(root: &Path) -> AppResult<Vec<StrategyInfo>> {
@@ -103,7 +93,7 @@ pub fn list_for_root(root: &Path) -> AppResult<Vec<StrategyInfo>> {
     }
 
     batches.sort_by_key(|strategy| strategy.name.to_ascii_lowercase());
-    let mut out = vec![auto_strategy()];
+    let mut out = Vec::new();
     if batches.is_empty() {
         out.extend(fallback_list());
     } else {
@@ -136,7 +126,7 @@ fn display_name(id: &str) -> &'static str {
 }
 
 pub fn is_known(id: &str) -> bool {
-    id == AUTO_ID || PROBE_ORDER.contains(&id)
+    PROBE_ORDER.contains(&id)
 }
 
 pub fn is_known_for_root(id: &str, root: &Path) -> bool {
@@ -393,6 +383,10 @@ mod tests {
         let strategies = list_for_root(&root).expect("strategy list");
         assert!(strategies.len() > 10);
         assert!(!strategies.iter().any(|strategy| strategy.name == "service"));
+        assert!(
+            strategies.iter().all(|strategy| !strategy.auto),
+            "the regular picker must contain only concrete strategies"
+        );
 
         let selected = strategies
             .iter()

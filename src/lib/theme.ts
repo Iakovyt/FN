@@ -31,7 +31,7 @@ export const THEMES: Record<ThemeKey, Theme> = {
     label: "Зелёная",
     pageBg: "#000",
     windowBg:
-      "radial-gradient(circle at 20% 15%, rgba(34,197,94,0.07), transparent 55%), radial-gradient(circle at 85% 85%, rgba(74,222,128,0.05), transparent 55%), linear-gradient(180deg, rgba(4,7,5,0.96), rgba(0,0,0,0.98))",
+      "radial-gradient(circle at 20% 15%, rgba(34,197,94,0.07), transparent 55%), radial-gradient(circle at 85% 85%, rgba(74,222,128,0.05), transparent 55%), linear-gradient(180deg, #040705, #000000)",
     windowBorder: "rgba(74,222,128,0.18)",
     shadow: "0 40px 90px -20px rgba(0,0,0,0.7)",
     card: "rgba(255,255,255,0.035)",
@@ -56,7 +56,7 @@ export const THEMES: Record<ThemeKey, Theme> = {
   black: {
     label: "Чёрная",
     pageBg: "#000",
-    windowBg: "linear-gradient(180deg, rgba(28,28,31,0.97), rgba(14,14,16,0.98))",
+    windowBg: "linear-gradient(180deg, #1c1c1f, #0e0e10)",
     windowBorder: "rgba(255,255,255,0.1)",
     shadow: "0 40px 90px -20px rgba(0,0,0,0.75)",
     card: "rgba(255,255,255,0.045)",
@@ -81,7 +81,7 @@ export const THEMES: Record<ThemeKey, Theme> = {
   light: {
     label: "Светлая",
     pageBg: "#e9ebee",
-    windowBg: "linear-gradient(180deg, rgba(255,255,255,0.98), rgba(244,246,247,0.99))",
+    windowBg: "linear-gradient(180deg, #ffffff, #f4f6f7)",
     windowBorder: "rgba(16,20,18,0.1)",
     shadow: "0 30px 70px -20px rgba(16,20,18,0.3)",
     card: "rgba(16,20,18,0.035)",

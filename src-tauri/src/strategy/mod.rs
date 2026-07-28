@@ -1,7 +1,6 @@
 pub mod bat_import;
 pub mod benchmark;
 pub mod fake_tls;
-pub mod healthcheck;
 pub mod schema;
 pub mod winws_mapper;
 
@@ -225,7 +224,9 @@ pub fn get_by_id(conn: &Connection, id: &str) -> AppResult<Option<Strategy>> {
 pub fn load_pool(conn: &Connection, source: Option<StrategySource>) -> AppResult<Vec<Strategy>> {
     let mut stmt = conn.prepare(
         "SELECT id, name, target, params_json, source, created_at FROM strategies
-         WHERE ?1 IS NULL OR source = ?1",
+         WHERE ?1 IS NULL OR source = ?1
+         ORDER BY is_active DESC, score DESC,
+                  COALESCE(last_tested_at, 0) DESC, name COLLATE NOCASE ASC",
     )?;
     let source_filter = source.map(|s| s.as_db_str().to_string());
     let rows = stmt.query_map(params![source_filter], row_to_strategy)?;

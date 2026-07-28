@@ -1,10 +1,11 @@
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::sync::atomic::Ordering;
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
 
-use crate::config::{AppConfig, Mode};
+use crate::config::AppConfig;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::strategies::{self, StrategyInfo};
@@ -21,6 +22,14 @@ pub struct Stats {
     pub active_modules: u32,
     pub traffic_bytes_per_sec: u64,
     pub uptime_secs: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatus {
+    pub zapret_running: bool,
+    pub tgws_running: bool,
+    pub hydra_scan_running: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -143,11 +152,21 @@ pub async fn zapret_start(app: AppHandle, strategy_id: String) -> AppResult<()> 
     }
 }
 
-#[tauri::command]
-pub fn zapret_stop(app: AppHandle, state: State<AppState>) -> AppResult<()> {
-    zapret::stop(&app);
+pub(crate) fn stop_zapret_and_save(app: &AppHandle) -> AppResult<()> {
+    let state = app.state::<AppState>();
+    if state.hydra_scan_running.load(Ordering::Acquire) {
+        return Err(AppError::Msg(
+            "Hydra: дождитесь завершения ручного подбора стратегии".into(),
+        ));
+    }
+    zapret::stop(app);
     state.config.lock().unwrap().zapret.enabled = false;
-    save_config(&app, &state)
+    save_config(app, &state)
+}
+
+#[tauri::command]
+pub fn zapret_stop(app: AppHandle) -> AppResult<()> {
+    stop_zapret_and_save(&app)
 }
 
 #[tauri::command]
@@ -289,6 +308,15 @@ pub fn get_stats(state: State<AppState>) -> Stats {
 }
 
 #[tauri::command]
+pub fn get_runtime_status(state: State<AppState>) -> RuntimeStatus {
+    RuntimeStatus {
+        zapret_running: state.zapret_running() || state.hydra_running(),
+        tgws_running: state.tgws_running(),
+        hydra_scan_running: state.hydra_scan_running.load(Ordering::Acquire),
+    }
+}
+
+#[tauri::command]
 pub fn get_logs(state: State<AppState>, module: String) -> Vec<String> {
     match module.as_str() {
         "zapret" => state.zapret_log.snapshot(),
@@ -305,6 +333,9 @@ fn hydra_db_error() -> AppError {
 
 #[tauri::command]
 pub fn get_active_strategy(state: State<AppState>) -> AppResult<Option<ActiveStrategyInfo>> {
+    if !state.hydra_running() {
+        return Ok(None);
+    }
     let db = state.db.as_ref().ok_or_else(hydra_db_error)?;
     let conn = db.conn.lock().unwrap();
     strategy::get_active_strategy_info(&conn)
@@ -312,35 +343,66 @@ pub fn get_active_strategy(state: State<AppState>) -> AppResult<Option<ActiveStr
 
 #[tauri::command]
 pub async fn trigger_rescan(app: AppHandle) -> AppResult<()> {
-    // Always honored regardless of Mode::Auto/Manual — see run_default_rescan's
-    // doc comment. Errors (nothing found, DB unavailable, ...) still surface
-    // to the caller instead of being swallowed the way the background
-    // triggers swallow-and-log them.
+    // This explicit command is Hydra's only scan trigger. Errors (nothing
+    // found, DB unavailable, ...) surface directly to the caller.
     run_hydra_rescan(&app).await?;
     Ok(())
 }
 
 pub(crate) async fn run_hydra_rescan(app: &AppHandle) -> AppResult<Strategy> {
-    // A manual click on "Автоподбор" means the user is deliberately handing
-    // control from the classic strategy runner to Hydra. Stop the classic
-    // process first instead of returning a confusing "автоподбор пропущен".
-    if app.state::<AppState>().zapret_running() {
-        zapret::stop(app);
-        app.state::<AppState>()
-            .config
-            .lock()
-            .unwrap()
-            .zapret
-            .enabled = false;
-        save_config(app, &app.state::<AppState>())?;
+    let state = app.state::<AppState>();
+    if state
+        .hydra_scan_running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return Err(AppError::Msg(
+            "Hydra: подбор уже выполняется — дождитесь его завершения".into(),
+        ));
     }
-    strategy::benchmark::run_default_rescan(app).await
-}
 
-#[tauri::command]
-pub fn set_mode(app: AppHandle, state: State<AppState>, mode: Mode) -> AppResult<()> {
-    state.config.lock().unwrap().hydra.mode = mode;
-    save_config(&app, &state)
+    let previous_manual = if state.zapret_running() {
+        let strategy_id = state.config.lock().unwrap().zapret.strategy_id.clone();
+        zapret::stop(app);
+        state.config.lock().unwrap().zapret.enabled = false;
+        let result = save_config(app, &state);
+        match result {
+            Ok(()) => Some(strategy_id),
+            Err(error) => {
+                state.hydra_scan_running.store(false, Ordering::Release);
+                return Err(error);
+            }
+        }
+    } else {
+        None
+    };
+
+    let result = strategy::benchmark::run_default_rescan(app).await;
+
+    let result = match (result, previous_manual) {
+        (Ok(strategy), _) => Ok(strategy),
+        (Err(scan_error), Some(strategy_id)) => {
+            crate::proc::log(
+                app,
+                "zapret",
+                format!("Hydra: восстанавливаю прежнюю стратегию «{strategy_id}»"),
+            );
+            match zapret::restore_after_hydra_scan(app, &strategy_id).await {
+                Ok(()) => {
+                    state.config.lock().unwrap().zapret.enabled = true;
+                    let _ = save_config(app, &state);
+                    Err(scan_error)
+                }
+                Err(restore_error) => Err(AppError::Msg(format!(
+                    "{scan_error}; не удалось восстановить прежнюю стратегию: {restore_error}"
+                ))),
+            }
+        }
+        (Err(error), None) => Err(error),
+    };
+
+    state.hydra_scan_running.store(false, Ordering::Release);
+    result
 }
 
 #[tauri::command]

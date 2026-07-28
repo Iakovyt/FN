@@ -19,7 +19,7 @@ pub struct ZapretConfig {
 impl Default for ZapretConfig {
     fn default() -> Self {
         Self {
-            strategy_id: "auto".into(),
+            strategy_id: "bat:general.bat".into(),
             folder_path: None,
             gaming_mode: false,
             auto_update: true,
@@ -49,18 +49,14 @@ impl Default for TgwsConfig {
     }
 }
 
-/// `Auto`: Hydra's background triggers (first-run, network-change,
-/// health-check degradation) may rescan and switch strategies on their
-/// own. `Manual`: those triggers stay quiet — the user is driving via the
-/// classic zapret UI or has asked Hydra to hold still — but the watchdog
-/// still keeps whatever Hydra last activated alive (that's process
-/// supervision, not strategy selection, so it isn't gated by mode) and a
-/// user-initiated `trigger_rescan` still always runs.
+/// Kept for backwards-compatible config parsing. FN 0.5.9 always normalizes
+/// this value to `Manual`: Hydra is started only by the explicit rescan
+/// button and never by a startup, network, health-check, or watchdog loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    #[default]
     Auto,
+    #[default]
     Manual,
 }
 
@@ -79,7 +75,7 @@ impl Default for HydraConfig {
     fn default() -> Self {
         Self {
             healthcheck_interval_secs: 180,
-            mode: Mode::default(),
+            mode: Mode::Manual,
         }
     }
 }
@@ -112,10 +108,26 @@ pub fn config_path(app: &AppHandle) -> AppResult<PathBuf> {
 }
 
 pub fn load(app: &AppHandle) -> AppConfig {
-    match config_path(app).and_then(|p| Ok(std::fs::read_to_string(p)?)) {
+    let config = match config_path(app).and_then(|p| Ok(std::fs::read_to_string(p)?)) {
         Ok(text) => serde_json::from_str(&text).unwrap_or_default(),
         Err(_) => AppConfig::default(),
+    };
+    normalize_runtime_config(config)
+}
+
+fn normalize_runtime_config(mut config: AppConfig) -> AppConfig {
+    // 0.5.8 exposed two independent automatic selectors. A persisted
+    // `strategyId: auto` starts the old blocking probe from the main toggle,
+    // while `hydra.mode: auto` enables startup/network/health-check rescans.
+    // From 0.5.9 Hydra is deliberately button-only and the regular Zapret
+    // switch always launches one concrete BAT strategy.
+    if config.zapret.strategy_id == "auto" {
+        config.zapret.strategy_id = "bat:general.bat".into();
+        // Do not silently launch a newly-migrated strategy at Windows login.
+        config.zapret.enabled = false;
     }
+    config.hydra.mode = Mode::Manual;
+    config
 }
 
 pub fn save(app: &AppHandle, cfg: &AppConfig) -> AppResult<()> {
@@ -138,4 +150,23 @@ pub fn copy_dir_all(source: &std::path::Path, destination: &std::path::Path) -> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrates_legacy_automatic_selectors_to_manual_mode() {
+        let mut config = AppConfig::default();
+        config.zapret.strategy_id = "auto".into();
+        config.zapret.enabled = true;
+        config.hydra.mode = Mode::Auto;
+
+        let migrated = normalize_runtime_config(config);
+
+        assert_eq!(migrated.zapret.strategy_id, "bat:general.bat");
+        assert!(!migrated.zapret.enabled);
+        assert_eq!(migrated.hydra.mode, Mode::Manual);
+    }
 }

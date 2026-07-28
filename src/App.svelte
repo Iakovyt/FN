@@ -27,11 +27,11 @@
   $: cssVars = themeToCssVars(theme);
 
   let config: AppConfig = {
-    zapret: { strategyId: "auto", folderPath: null, gamingMode: false, autoUpdate: true, autoIpset: true, enabled: false },
+    zapret: { strategyId: "bat:general.bat", folderPath: null, gamingMode: false, autoUpdate: true, autoIpset: true, enabled: false },
     tgws: { host: "127.0.0.1", port: 2222, secret: "", enabled: false },
   };
   let strategies: StrategyInfo[] = [
-    { id: "auto", name: "Авто-подбор (рекомендуется)", gaming: false, auto: true },
+    { id: "bat:general.bat", name: "general", gaming: false, auto: false },
   ];
   let zapretRunning = false;
   let tgwsRunning = false;
@@ -90,7 +90,6 @@
         toasts.success(`Hydra: активирована «${p.name}»`);
         refreshActiveStrategy();
       }),
-      await api.onStrategyDegraded((p) => toasts.error(`Hydra: деградация «${p.name}», пересканирую…`)),
       await api.onBenchmarkStarted(() => {
         rescanBusy = true;
         hydraError = null;
@@ -103,14 +102,25 @@
         rescanBusy = false;
         hydraError = p.message;
       }),
-      await api.onNoAlternativeFound((p) => toasts.info(`Hydra: «${p.strategy}» остаётся лучшим вариантом`)),
     );
 
+    api.getRuntimeStatus().then((status) => {
+      zapretRunning = status.zapretRunning;
+      tgwsRunning = status.tgwsRunning;
+      rescanBusy = status.hydraScanRunning;
+    }).catch((e) => toasts.error(`Статус модулей: ${errText(e)}`));
     api.getActiveStrategy().then((s) => (activeStrategy = s)).catch((e) => toasts.error(`Hydra: ${errText(e)}`));
     const [savedZapretLogs, savedTgwsLogs] = await Promise.all([api.getLogs("zapret"), api.getLogs("tgws")]);
     zapretLogs = savedZapretLogs.slice(-MAX_LOG);
     tgwsLogs = savedTgwsLogs.slice(-MAX_LOG);
-    api.listStrategies().then((s) => (strategies = s)).catch((e) => toasts.error(`Стратегии: ${errText(e)}`));
+    api.listStrategies().then(async (available) => {
+      strategies = available;
+      if (available.length > 0 && !available.some((strategy) => strategy.id === config.zapret.strategyId)) {
+        config.zapret.strategyId = available[0].id;
+        config = config;
+        await api.setStrategy(available[0].id);
+      }
+    }).catch((e) => toasts.error(`Стратегии: ${errText(e)}`));
     api.ensureZapretInstalled().then((st) => {
       if (!st.installed) toasts.info(st.stage);
     }).catch((e) => toasts.error(`Установка zapret: ${errText(e)}`));
@@ -331,7 +341,7 @@
           config={config.zapret}
           {strategies}
           running={zapretRunning}
-          busy={zapretBusy}
+          busy={zapretBusy || rescanBusy}
           logs={zapretLogs}
           on:toggle={(e) => toggleZapret(e.detail)}
           on:strategy={(e) => changeStrategy(e.detail)}
@@ -378,7 +388,7 @@
 
         <section class="settings-card about">
           <strong>О приложении</strong>
-          <span>FN 0.5.8 · Tauri + Rust + Svelte</span>
+          <span>FN 0.5.9 · Tauri + Rust + Svelte</span>
           <small>Использует Zapret 1.10.0 и TGWS Proxy от Flowseal, WinDivert, Microsoft Visual C++ Runtime и WebView2.</small>
         </section>
 
@@ -396,7 +406,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    background: #000;
+    background: transparent;
     font-family: "Golos Text", "Segoe UI", sans-serif;
     transition: background 0.3s ease;
   }
@@ -408,7 +418,11 @@
     overflow: hidden;
     background-image: var(--fn-window-bg);
     border: 1px solid var(--fn-window-border);
-    border-radius: 0;
+    border-radius: 22px;
+    clip-path: inset(0 round 22px);
+    transform: translateZ(0);
+    isolation: isolate;
+    backface-visibility: hidden;
     color: var(--fn-text);
   }
   .fn-titlebar {

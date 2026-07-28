@@ -12,13 +12,11 @@ import type {
   BenchmarkStartedPayload,
   DiagnosticEntry,
   FolderSelection,
-  HydraMode,
   InstallStatus,
   LogLine,
   ModuleStatus,
-  NoAlternativeFoundPayload,
+  RuntimeStatus,
   Stats,
-  StrategyDegradedPayload,
   StrategyInfo,
   StrategySwitchedPayload,
   ToastPayload,
@@ -83,6 +81,8 @@ export const refreshTgwsSecret = () => invoke<string>("refresh_tgws_secret");
 // ---- Stats / logs -------------------------------------------------------
 
 export const getStats = () => invoke<Stats>("get_stats");
+export const getRuntimeStatus = () =>
+  invoke<RuntimeStatus>("get_runtime_status");
 
 export const getLogs = (module: string) =>
   invoke<string[]>("get_logs", { module });
@@ -93,9 +93,6 @@ export const getActiveStrategy = () =>
   invoke<ActiveStrategyInfo | null>("get_active_strategy");
 
 export const triggerRescan = () => invoke<void>("trigger_rescan");
-
-export const setHydraMode = (mode: HydraMode) =>
-  invoke<void>("set_mode", { mode });
 
 export const getDiagnostics = () =>
   invoke<DiagnosticEntry[]>("get_diagnostics");
@@ -124,11 +121,6 @@ export const onStrategySwitched = (
 ): Promise<UnlistenFn> =>
   listen<StrategySwitchedPayload>("strategy_switched", (e) => cb(e.payload));
 
-export const onStrategyDegraded = (
-  cb: (p: StrategyDegradedPayload) => void,
-): Promise<UnlistenFn> =>
-  listen<StrategyDegradedPayload>("strategy_degraded", (e) => cb(e.payload));
-
 export const onBenchmarkStarted = (
   cb: (p: BenchmarkStartedPayload) => void,
 ): Promise<UnlistenFn> =>
@@ -143,8 +135,3 @@ export const onBenchmarkExhausted = (
   cb: (p: BenchmarkExhaustedPayload) => void,
 ): Promise<UnlistenFn> =>
   listen<BenchmarkExhaustedPayload>("benchmark_exhausted", (e) => cb(e.payload));
-
-export const onNoAlternativeFound = (
-  cb: (p: NoAlternativeFoundPayload) => void,
-): Promise<UnlistenFn> =>
-  listen<NoAlternativeFoundPayload>("no_alternative_found", (e) => cb(e.payload));

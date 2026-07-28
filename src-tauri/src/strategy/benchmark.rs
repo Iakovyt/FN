@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::net::UdpSocket;
 
@@ -182,10 +183,14 @@ pub async fn probe_udp_relay(
 const HYDRA_BENCH_HOSTLIST: &str = "hydra-benchmark.txt";
 const HYDRA_PRODUCTION_HOSTLIST: &str = "hydra-target.txt";
 const SETTLE_TIME: Duration = Duration::from_millis(800);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
-const ATTEMPTS_PER_TARGET: usize = 3;
-const EARLY_EXIT_SCORE: f64 = 0.95;
-const MIN_VIABLE_SCORE: f64 = 0.05;
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const ATTEMPTS_PER_TARGET: usize = 1;
+const MAX_SCAN_CANDIDATES: usize = 8;
+const EARLY_EXIT_SCORE: f64 = 0.90;
+// With two default targets, a partial success tops out below 0.75. Requiring
+// this threshold prevents Hydra from activating a strategy that only fixes
+// Discord or only fixes YouTube.
+const MIN_VIABLE_SCORE: f64 = 0.75;
 
 /// A winws instance running a candidate strategy purely for benchmarking.
 ///
@@ -241,11 +246,58 @@ async fn spawn_with_hostlist(
     std::fs::write(&hostlist_path, target_hosts.join("\n"))?;
 
     let args = winws_mapper::build_winws_args(&strategy.params, target_hosts, &hostlist_path);
+    let mut args = args;
+    materialize_inline_payloads(&mut args, &paths.bin)?;
     // Hydra is part of the Zapret module in the UI. Route child output to the
     // Zapret log ring instead of an unknown module that the frontend would
     // otherwise misclassify as TGWS output.
-    let winws = WinwsHandle::spawn(app, "zapret", &paths.winws(), &args, &paths.root)?;
+    let winws = WinwsHandle::spawn(app, "zapret", &paths.winws(), &args, &paths.bin)?;
     Ok((winws, hostlist_path))
+}
+
+const FILE_PAYLOAD_FLAGS: &[&str] = &[
+    "--dpi-desync-split-seqovl-pattern",
+    "--dpi-desync-fake-tls",
+    "--dpi-desync-fake-quic",
+    "--dpi-desync-fake-discord",
+    "--dpi-desync-fake-stun",
+    "--dpi-desync-fake-http",
+    "--dpi-desync-fake-unknown-udp",
+];
+
+/// The database stores fake payloads as hex so strategies are portable.
+/// Passing every blob inline can exceed Windows' 32K command-line limit
+/// (several Zapret 1.10.0 strategies do). Materialize large values back to
+/// deterministic files and pass their paths to winws instead.
+fn materialize_inline_payloads(args: &mut [String], bin_dir: &std::path::Path) -> AppResult<()> {
+    std::fs::create_dir_all(bin_dir)?;
+    for argument in args {
+        let Some((flag, value)) = argument.split_once('=') else {
+            continue;
+        };
+        let Some(hex) = value.strip_prefix("0x") else {
+            continue;
+        };
+        if hex.len() <= 512 || !FILE_PAYLOAD_FLAGS.contains(&flag) {
+            continue;
+        }
+        let bytes = crate::strategy::schema::decode_hex(hex)
+            .ok_or_else(|| AppError::Msg(format!("Hydra: некорректный payload для {flag}")))?;
+        let digest = Sha256::digest(&bytes);
+        let file_name = format!(
+            "fn-hydra-{}.bin",
+            digest[..12]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        let path = bin_dir.join(file_name);
+        if !path.is_file() {
+            std::fs::write(&path, bytes)?;
+        }
+        *argument = format!("{flag}={}", path.to_string_lossy());
+    }
+    Ok(())
 }
 
 fn score_from(successes: usize, attempts: usize, latencies: &[u64]) -> f64 {
@@ -325,31 +377,26 @@ fn with_db<T>(app: &AppHandle, f: impl FnOnce(&Connection) -> AppResult<T>) -> A
     f(&conn)
 }
 
-/// Loads the current strategy pool and runs `run_benchmark` against
-/// `DEFAULT_TARGETS` — the one path shared by the first-run trigger,
-/// network-change trigger, health-check's degradation handler, and the
-/// manual `trigger_rescan` IPC command (Stage 4). Unlike those callers'
-/// own mode-gating (see `AppState::hydra_mode`), this function itself
-/// always runs when called — a manual rescan request must always be
-/// honored regardless of Hydra's automatic/manual mode.
+/// Loads the current strategy pool and runs a finite, user-triggered scan
+/// against `DEFAULT_TARGETS`. There are no startup, network, health-check,
+/// or watchdog callers.
 pub async fn run_default_rescan(app: &AppHandle) -> AppResult<Strategy> {
     crate::zapret::ensure_installed(app).await?;
     let state = app.state::<AppState>();
     let _runtime_guard = state.zapret_update.lock().await;
-    let pool = with_db(app, |conn| crate::strategy::load_pool(conn, None))?;
+    let mut pool = with_db(app, |conn| crate::strategy::load_pool(conn, None))?;
     if pool.is_empty() {
         return Err(AppError::Msg("Hydra: пул стратегий пуст".into()));
     }
+    pool.truncate(MAX_SCAN_CANDIDATES);
     run_benchmark(app, &pool, DEFAULT_TARGETS).await
 }
 
 /// Tests `pool` sequentially against `targets`, scores each strategy
 /// (`score = success_rate * 0.75 + (1 - avg_latency_ms/2000).clamp(0,1) * 0.25`,
-/// 3 attempts per target per strategy), records every result to
-/// `strategy_history`, and activates the best strategy found — bailing
-/// early past a 0.95 score. Emits the same event names Stage 4 wires up
-/// (`benchmark_started`, `benchmark_progress`, `benchmark_exhausted`,
-/// `strategy_switched`) so the UI layer has nothing to rename later.
+/// one attempt per target per strategy), records every result, and activates
+/// the best strategy found — bailing early past a 0.90 score. Progress is
+/// emitted through the benchmark and strategy events consumed by the UI.
 pub async fn run_benchmark(
     app: &AppHandle,
     pool: &[Strategy],
@@ -377,6 +424,9 @@ pub async fn run_benchmark(
 
     let previous_hydra = {
         let state = app.state::<AppState>();
+        state
+            .hydra_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         let mut process = state.hydra.lock().unwrap();
         let active_id = state.hydra_active_strategy_id.lock().unwrap().take();
         let active_targets = std::mem::take(&mut *state.hydra_active_target_hosts.lock().unwrap());
@@ -484,8 +534,8 @@ pub async fn run_benchmark(
 /// not the legacy `AppState.zapret` slot) and confirms it's still alive a
 /// moment later, mirroring `zapret::confirm_started`.
 /// Spawns `strategy` as Hydra's production process and installs it into
-/// `AppState.hydra`. `pub(crate)` (not private) because `bypass::watchdog`
-/// calls this same path to rebuild an identical process after a crash.
+/// `AppState.hydra`. It remains `pub(crate)` so explicit command paths can
+/// reuse the same confirmed activation routine without a background loop.
 pub(crate) async fn activate_in_production(
     app: &AppHandle,
     strategy: &Strategy,
@@ -493,6 +543,9 @@ pub(crate) async fn activate_in_production(
 ) -> AppResult<()> {
     {
         let state = app.state::<AppState>();
+        state
+            .hydra_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         state.hydra.lock().unwrap().stop();
     }
 
@@ -510,11 +563,56 @@ pub(crate) async fn activate_in_production(
 
     let state = app.state::<AppState>();
     *state.hydra.lock().unwrap() = winws.into_inner();
+    let generation = state
+        .hydra_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
     *state.hydra_active_strategy_id.lock().unwrap() = Some(strategy.id.clone());
     *state.hydra_active_target_hosts.lock().unwrap() = target_hosts.to_vec();
     crate::tray::update_tooltip(app, Some(&strategy.name));
     crate::proc::emit_status(app, "zapret", true);
+    monitor_hydra_exit(app.clone(), generation);
     Ok(())
+}
+
+/// Observes exactly one promoted Hydra process. Restarts/rescans invalidate
+/// the captured generation, so monitor tasks never follow a replacement
+/// process and never restart anything automatically.
+fn monitor_hydra_exit(app: AppHandle, generation: u64) {
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let state = app.state::<AppState>();
+            if state
+                .hydra_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != generation
+            {
+                break;
+            }
+            if state.hydra_running() {
+                continue;
+            }
+            if state
+                .hydra_generation
+                .compare_exchange(
+                    generation,
+                    generation + 1,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                )
+                .is_err()
+            {
+                break;
+            }
+            *state.hydra_active_strategy_id.lock().unwrap() = None;
+            state.hydra_active_target_hosts.lock().unwrap().clear();
+            crate::tray::update_tooltip(&app, None);
+            crate::proc::log(&app, "zapret", "Hydra: процесс winws.exe остановлен");
+            crate::proc::emit_status(&app, "zapret", false);
+            break;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -587,6 +685,55 @@ mod tests {
     #[test]
     fn rejects_short_response() {
         assert!(!is_matching_stun_response(&[0x01, 0x01], &[0u8; 12]));
+    }
+
+    #[test]
+    fn materializes_large_payloads_to_keep_windows_command_short() {
+        let root = std::env::temp_dir().join(format!(
+            "fn-hydra-payload-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut args = vec![
+            format!("--dpi-desync-fake-tls=0x{}", "ab".repeat(600)),
+            "--dpi-desync-fake-tls=0x00000000".to_string(),
+        ];
+
+        materialize_inline_payloads(&mut args, &root).unwrap();
+
+        assert!(args[0].starts_with("--dpi-desync-fake-tls="));
+        assert!(!args[0].contains("0x"));
+        assert!(std::path::Path::new(args[0].split_once('=').unwrap().1).is_file());
+        assert_eq!(args[1], "--dpi-desync-fake-tls=0x00000000");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn every_builtin_fits_the_windows_command_line_after_materializing_payloads() {
+        let root = std::env::temp_dir().join(format!(
+            "fn-hydra-command-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let hostlist = root.join("hydra-target.txt");
+        let targets = vec!["discord.com".to_string(), "www.youtube.com".to_string()];
+
+        for strategy in crate::strategy::load_builtin_strategies() {
+            let mut args =
+                winws_mapper::build_winws_args(&strategy.params, &targets, &hostlist);
+            materialize_inline_payloads(&mut args, &root).unwrap();
+            let command_len = args.iter().map(|arg| arg.len() + 1).sum::<usize>();
+            assert!(
+                command_len < 30_000,
+                "{} still produces a {}-character command",
+                strategy.name,
+                command_len
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

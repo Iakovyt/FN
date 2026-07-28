@@ -13,10 +13,30 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 pub fn kill_image(image: &str) {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("taskkill.exe")
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let Ok(mut child) = std::process::Command::new("taskkill.exe")
         .args(["/F", "/IM", image])
         .creation_flags(CREATE_NO_WINDOW)
-        .output();
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => break,
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 #[cfg(not(windows))]

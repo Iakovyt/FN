@@ -13,7 +13,7 @@ body {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: #000;
+  background: transparent;
   font-family: "Golos Text", "Segoe UI", sans-serif;
   -webkit-font-smoothing: antialiased;
   user-select: none;
@@ -44,6 +44,7 @@ textarea {
   width: 100vw;
   height: 100vh;
   overflow: hidden;
+  background: transparent;
 }
 
 @keyframes fn-window-wash {

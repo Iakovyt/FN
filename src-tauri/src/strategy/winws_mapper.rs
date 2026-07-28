@@ -98,7 +98,13 @@ fn push_leg_args(
     for file in &leg.hosts.hostlist_files {
         args.push(format!("--hostlist={}", resolve(lists_dir, file)));
     }
-    if !target_hosts.is_empty() {
+    // Only extend legs that already perform domain matching. Hostless
+    // Discord/STUN and IPSet-only legs must stay hostless; adding a domain
+    // list there prevents Discord voice packets (which carry no hostname)
+    // from matching the original Zapret strategy.
+    let uses_domain_matching =
+        !leg.hosts.hostlist_files.is_empty() || !leg.hosts.hostlist_domains.is_empty();
+    if !target_hosts.is_empty() && uses_domain_matching {
         args.push(format!("--hostlist={}", hostlist_path.display()));
     }
     if !leg.hosts.hostlist_domains.is_empty() {
@@ -299,5 +305,19 @@ mod tests {
 
         assert!(args.iter().all(|arg| !arg.contains("GameFilter")));
         assert_eq!(args.iter().filter(|arg| arg.as_str() == "--new").count(), 1);
+    }
+
+    #[test]
+    fn does_not_add_target_hostlist_to_hostless_discord_voice_leg() {
+        let mut voice = DesyncLeg::new(LegProto::Udp, "19294-19344,50000-50100");
+        voice.filter_l7 = vec!["discord".into(), "stun".into()];
+        voice.desync_mode = vec![DesyncMode::Fake];
+        let params = BypassParams { legs: vec![voice] };
+        let hostlist = PathBuf::from(r"C:\fake\lists\hydra-target.txt");
+
+        let args = build_winws_args(&params, &["discord.com".into()], &hostlist);
+
+        assert!(args.iter().all(|argument| !argument.starts_with("--hostlist=")));
+        assert!(args.contains(&"--filter-l7=discord,stun".to_string()));
     }
 }

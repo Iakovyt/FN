@@ -1,8 +1,8 @@
 use std::collections::VecDeque;
 use std::process::Child;
-use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::AppConfig;
 use crate::db::Db;
@@ -24,11 +24,28 @@ impl ProcHandle {
         }
     }
 
-    /// Kill the child if present and reap it. Idempotent.
+    /// Kill the child if present and reap it without waiting forever.
+    ///
+    /// On Windows, an unconditional `wait()` after a failed kill can freeze
+    /// the caller while the child remains alive.
     pub fn stop(&mut self) {
         if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let _ = c.wait();
+            match c.try_wait() {
+                Ok(Some(_)) | Err(_) => return,
+                Ok(None) => {}
+            }
+            if c.kill().is_err() {
+                return;
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                match c.try_wait() {
+                    Ok(Some(_)) | Err(_) => break,
+                    Ok(None) if Instant::now() >= deadline => break,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
         }
     }
 }
@@ -66,6 +83,10 @@ pub struct AppState {
     /// Hydra never observe a partially refreshed Zapret runtime.
     pub zapret_update: tokio::sync::Mutex<()>,
     pub zapret: Mutex<ProcHandle>,
+    /// Identifies the currently monitored classic Zapret process. Restarting
+    /// invalidates older monitor tasks instead of letting them follow a new
+    /// child in the shared slot.
+    pub zapret_generation: AtomicU64,
     pub tgws: Mutex<ProcHandle>,
     pub zapret_log: LogRing,
     pub tgws_log: LogRing,
@@ -74,7 +95,7 @@ pub struct AppState {
     pub started_at: Instant,
     /// Release tag of the installed zapret copy, if known.
     pub zapret_tag: Mutex<Option<String>>,
-    /// The concrete strategy winws is currently running (resolved from "auto").
+    /// The concrete strategy winws is currently running.
     pub active_strategy: Mutex<Option<String>>,
     /// Hydra's strategy/history store. `None` when the DB failed to open
     /// (e.g. a locked or corrupt file) — Hydra features degrade instead of
@@ -85,11 +106,17 @@ pub struct AppState {
     /// slot) so Hydra never fights the legacy control surface
     /// (`zapret_stop`, `set_gaming_mode`, ...) over the same handle.
     pub hydra: Mutex<ProcHandle>,
+    /// Identifies Hydra's currently promoted production process.
+    pub hydra_generation: AtomicU64,
     pub hydra_active_strategy_id: Mutex<Option<String>>,
-    /// The `target_hosts` last used to activate `hydra_active_strategy_id`,
-    /// so the watchdog can rebuild identical args after a crash without
-    /// guessing (see `bypass::watchdog`).
+    /// The `target_hosts` last used to activate `hydra_active_strategy_id`.
+    /// Kept with the active process for diagnostics and future explicit
+    /// restarts; no background watchdog consumes it.
     pub hydra_active_target_hosts: Mutex<Vec<String>>,
+    /// Single-flight guard for the user-triggered Hydra scan. Automatic
+    /// scans no longer exist, and a second click is rejected instead of
+    /// being queued behind a minutes-long benchmark.
+    pub hydra_scan_running: AtomicBool,
 }
 
 impl AppState {
@@ -98,6 +125,7 @@ impl AppState {
             config: Mutex::new(config),
             zapret_update: tokio::sync::Mutex::new(()),
             zapret: Mutex::new(ProcHandle::default()),
+            zapret_generation: AtomicU64::new(0),
             tgws: Mutex::new(ProcHandle::default()),
             zapret_log: LogRing::new(),
             tgws_log: LogRing::new(),
@@ -107,8 +135,10 @@ impl AppState {
             active_strategy: Mutex::new(None),
             db,
             hydra: Mutex::new(ProcHandle::default()),
+            hydra_generation: AtomicU64::new(0),
             hydra_active_strategy_id: Mutex::new(None),
             hydra_active_target_hosts: Mutex::new(Vec::new()),
+            hydra_scan_running: AtomicBool::new(false),
         }
     }
 
@@ -118,10 +148,6 @@ impl AppState {
 
     pub fn hydra_running(&self) -> bool {
         self.hydra.lock().unwrap().is_running()
-    }
-
-    pub fn hydra_mode(&self) -> crate::config::Mode {
-        self.config.lock().unwrap().hydra.mode
     }
 
     pub fn tgws_running(&self) -> bool {
