@@ -378,7 +378,7 @@
 
         <section class="settings-card about">
           <strong>О приложении</strong>
-          <span>FN 0.5.7 · Tauri + Rust + Svelte</span>
+          <span>FN 0.5.8 · Tauri + Rust + Svelte</span>
           <small>Использует Zapret 1.10.0 и TGWS Proxy от Flowseal, WinDivert, Microsoft Visual C++ Runtime и WebView2.</small>
         </section>
 
@@ -408,12 +408,8 @@
     overflow: hidden;
     background-image: var(--fn-window-bg);
     border: 1px solid var(--fn-window-border);
-    border-radius: 22px;
+    border-radius: 0;
     color: var(--fn-text);
-    clip-path: inset(0 round 22px);
-    transform: translateZ(0);
-    isolation: isolate;
-    backface-visibility: hidden;
   }
   .fn-titlebar {
     height: 46px;
