@@ -33,8 +33,19 @@ pub fn build_winws_args(
         args.push(format!("--wf-udp={wf_udp}"));
     }
 
-    let leg_count = params.legs.len();
-    for (index, leg) in params.legs.iter().enumerate() {
+    // BAT imports may contain optional gaming legs with delayed environment
+    // variables such as `%GameFilterTCP%`. Hydra does not execute the BAT
+    // preamble that defines them, so forwarding those placeholders verbatim
+    // makes winws reject the entire command line. The automatic selector only
+    // benchmarks its concrete Discord/YouTube legs; optional gaming legs stay
+    // under the classic BAT runner.
+    let concrete_legs: Vec<&DesyncLeg> = params
+        .legs
+        .iter()
+        .filter(|leg| ports_are_concrete(&leg.ports))
+        .collect();
+    let leg_count = concrete_legs.len();
+    for (index, leg) in concrete_legs.into_iter().enumerate() {
         push_leg_args(&mut args, leg, target_hosts, hostlist_path, lists_dir);
         if index + 1 < leg_count {
             args.push("--new".to_string());
@@ -47,7 +58,7 @@ pub fn build_winws_args(
 fn union_ports(params: &BypassParams, proto: LegProto) -> Option<String> {
     let mut seen = Vec::new();
     for leg in &params.legs {
-        if leg.proto != proto {
+        if leg.proto != proto || !ports_are_concrete(&leg.ports) {
             continue;
         }
         for token in leg.ports.split(',') {
@@ -58,6 +69,11 @@ fn union_ports(params: &BypassParams, proto: LegProto) -> Option<String> {
         }
     }
     (!seen.is_empty()).then(|| seen.join(","))
+}
+
+fn ports_are_concrete(ports: &str) -> bool {
+    let ports = ports.trim();
+    !ports.is_empty() && !ports.contains('%') && !ports.contains('!')
 }
 
 fn push_leg_args(
@@ -266,5 +282,22 @@ mod tests {
         assert!(args.contains(&"--dpi-desync-split-pos=1,midsld".to_string()));
         assert!(args.contains(&"--dpi-desync-fake-tls=0xaabbcc".to_string()));
         assert!(args.contains(&"--dpi-desync-fake-quic=0xddeeff".to_string()));
+    }
+
+    #[test]
+    fn skips_unresolved_batch_variable_legs() {
+        let mut params = sample_params();
+        params
+            .legs
+            .push(DesyncLeg::new(LegProto::Tcp, "%GameFilterTCP%"));
+        params
+            .legs
+            .push(DesyncLeg::new(LegProto::Udp, "!GameFilterUDP!"));
+
+        let hostlist = PathBuf::from(r"C:\fake\lists\hydra-target.txt");
+        let args = build_winws_args(&params, &[], &hostlist);
+
+        assert!(args.iter().all(|arg| !arg.contains("GameFilter")));
+        assert_eq!(args.iter().filter(|arg| arg.as_str() == "--new").count(), 1);
     }
 }

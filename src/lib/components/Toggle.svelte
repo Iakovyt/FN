@@ -29,7 +29,7 @@
     width: 32px;
     height: 17px;
     border-radius: 20px;
-    background: rgba(255, 255, 255, 0.12);
+    background: var(--fn-toggle-off);
     position: relative;
     cursor: pointer;
     transition: background 0.15s ease;
@@ -38,7 +38,7 @@
     padding: 0;
   }
   .toggle.on {
-    background: var(--green);
+    background: var(--fn-accent-1);
   }
   .toggle.disabled {
     opacity: 0.45;

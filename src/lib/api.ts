@@ -7,11 +7,11 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveStrategyInfo,
   AppConfig,
+  BenchmarkExhaustedPayload,
   BenchmarkProgressPayload,
   BenchmarkStartedPayload,
   DiagnosticEntry,
   FolderSelection,
-  HistoryEntry,
   HydraMode,
   InstallStatus,
   LogLine,
@@ -103,9 +103,6 @@ export const getDiagnostics = () =>
 export const runDiagnosticFix = (id: string) =>
   invoke<void>("run_diagnostic_fix", { id });
 
-export const getStrategyHistory = (limit: number) =>
-  invoke<HistoryEntry[]>("get_strategy_history", { limit });
-
 // ---- Events -------------------------------------------------------------
 
 export const onModuleStatus = (cb: (s: ModuleStatus) => void): Promise<UnlistenFn> =>
@@ -142,16 +139,12 @@ export const onBenchmarkProgress = (
 ): Promise<UnlistenFn> =>
   listen<BenchmarkProgressPayload>("benchmark_progress", (e) => cb(e.payload));
 
-export const onBenchmarkExhausted = (cb: () => void): Promise<UnlistenFn> =>
-  listen("benchmark_exhausted", () => cb());
+export const onBenchmarkExhausted = (
+  cb: (p: BenchmarkExhaustedPayload) => void,
+): Promise<UnlistenFn> =>
+  listen<BenchmarkExhaustedPayload>("benchmark_exhausted", (e) => cb(e.payload));
 
 export const onNoAlternativeFound = (
   cb: (p: NoAlternativeFoundPayload) => void,
 ): Promise<UnlistenFn> =>
   listen<NoAlternativeFoundPayload>("no_alternative_found", (e) => cb(e.payload));
-
-/** Fired by the tray's "История переключений" item — there's no separate
- * history window (this app has a single small popup window), so the tray
- * asks the main window to show itself and expand the panel instead. */
-export const onOpenHistoryRequest = (cb: () => void): Promise<UnlistenFn> =>
-  listen("open-history-request", () => cb());

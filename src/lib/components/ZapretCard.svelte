@@ -2,6 +2,7 @@
   import { createEventDispatcher } from "svelte";
   import Toggle from "./Toggle.svelte";
   import LogPanel from "./LogPanel.svelte";
+  import { ClipboardList, Gamepad2, RefreshCw, Shield, Plus } from "lucide-svelte";
   import type { StrategyInfo, ZapretConfig } from "../types";
   import { normalizeZapretEntry } from "../validation";
 
@@ -45,7 +46,7 @@
 <div class="card">
   <div class="card-head">
     <div class="card-head-left">
-      <span class="icon">◈</span>
+      <span class="icon"><Shield size={15} strokeWidth={2} /></span>
       <span>Запрет</span>
     </div>
     <Toggle on={running} disabled={busy} on:change={(e) => dispatch("toggle", e.detail)} />
@@ -64,15 +65,15 @@
   </select>
 
   <div class="row">
-    <span>🎮 Игровой режим</span>
+    <span><Gamepad2 size={14} strokeWidth={1.8} /> Игровой режим</span>
     <Toggle on={config.gamingMode} on:change={(e) => dispatch("gaming", e.detail)} />
   </div>
   <div class="row">
-    <span>🔄 Автообновление стратегий</span>
+    <span><RefreshCw size={14} strokeWidth={1.8} /> Автообновление стратегий</span>
     <Toggle on={config.autoUpdate} on:change={(e) => dispatch("autoUpdate", e.detail)} />
   </div>
   <div class="row">
-    <span>📋 Автодобавление IPset</span>
+    <span><ClipboardList size={14} strokeWidth={1.8} /> Автодобавление IPset</span>
     <Toggle on={config.autoIpset} on:change={(e) => dispatch("autoIpset", e.detail)} />
   </div>
 
@@ -95,7 +96,7 @@
       disabled={!entryValue.trim() || !entryValid || busy}
       on:click={submitEntry}
     >
-      +
+      <Plus size={14} strokeWidth={2} />
     </button>
   </div>
 
@@ -105,18 +106,23 @@
 <style>
   .card {
     position: relative;
-    background: var(--card);
-    backdrop-filter: blur(10px);
-    border: 0.5px solid var(--border);
-    border-radius: 12px;
-    padding: 14px;
-    margin-bottom: 10px;
+    background: var(--fn-card);
+    border: 1px solid var(--fn-card-border);
+    border-radius: 16px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    transition: border-color 0.2s ease, transform 0.2s ease;
+  }
+  .card:hover {
+    border-color: rgba(74, 222, 128, 0.32);
+    transform: translateY(-1px);
   }
   .card-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 10px;
   }
   .card-head-left {
     display: flex;
@@ -124,65 +130,63 @@
     gap: 8px;
   }
   .card-head-left span:last-child {
-    color: var(--text);
-    font-size: 13px;
+    color: var(--fn-text);
+    font-family: "Unbounded", "Segoe UI", sans-serif;
+    font-size: 13.5px;
     font-weight: 600;
   }
   .icon {
-    font-size: 15px;
-    color: var(--text-icon);
+    display: inline-flex;
+    color: var(--fn-accent-1);
   }
   .small {
-    color: var(--text-muted);
+    color: var(--fn-text-muted);
     font-size: 11px;
     display: block;
-    margin-bottom: 4px;
+    margin-bottom: -6px;
   }
   select {
     width: 100%;
-    background: rgba(255, 255, 255, 0.06);
-    border: 0.5px solid var(--border-input);
-    color: var(--text);
-    font-size: 12px;
-    border-radius: 8px;
-    padding: 7px 8px;
-    margin-bottom: 10px;
+    background: var(--fn-input);
+    border: 1px solid var(--fn-input-border);
+    color: var(--fn-text2);
+    font-size: 12.5px;
+    border-radius: 10px;
+    padding: 9px 12px;
     appearance: none;
     outline: none;
     cursor: pointer;
-    color-scheme: dark;
+    color-scheme: inherit;
   }
   select option {
-    background: #171a2a;
-    color: var(--text);
+    background: var(--fn-dropdown-bg);
+    color: var(--fn-text);
   }
   .row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 8px;
   }
   .row span {
-    color: var(--text-2);
-    font-size: 12px;
+    color: var(--fn-text2);
+    font-size: 12.5px;
     display: flex;
     align-items: center;
     gap: 6px;
   }
   .ipset-row {
     display: flex;
-    gap: 6px;
-    margin-top: 4px;
+    gap: 8px;
   }
   .ipset-row input {
     flex: 1;
     min-width: 0;
-    background: rgba(255, 255, 255, 0.06);
-    border: 0.5px solid var(--border-input);
-    color: var(--text);
-    font-size: 12px;
-    border-radius: 8px;
-    padding: 7px 8px;
+    background: var(--fn-input);
+    border: 1px solid var(--fn-input-border);
+    color: var(--fn-text);
+    font-size: 12.5px;
+    border-radius: 10px;
+    padding: 9px 12px;
     outline: none;
   }
   .ipset-row.invalid input {
@@ -190,17 +194,18 @@
   }
   .add-btn {
     flex-shrink: 0;
-    width: 32px;
-    border-radius: 8px;
-    background: rgba(127, 119, 221, 0.18);
-    border: 0.5px solid var(--border-input);
-    color: var(--text-icon);
-    font-size: 16px;
-    line-height: 1;
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+    border-radius: 10px;
+    background: var(--fn-card);
+    border: 1px solid var(--fn-card-border);
+    color: var(--fn-text2);
     cursor: pointer;
   }
   .add-btn:hover:not(:disabled) {
-    background: rgba(127, 119, 221, 0.3);
+    background: var(--fn-dropdown-hover-bg);
   }
   .add-btn:disabled {
     opacity: 0.4;

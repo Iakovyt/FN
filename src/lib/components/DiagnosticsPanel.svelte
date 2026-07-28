@@ -50,7 +50,14 @@
 </script>
 
 <div class="wrap">
-  <button type="button" class="head" aria-expanded={expanded} on:click={toggle}>
+  <div
+    class="head"
+    role="button"
+    tabindex="0"
+    aria-expanded={expanded}
+    on:click={toggle}
+    on:keydown={(event) => (event.key === "Enter" || event.key === " ") && (event.preventDefault(), toggle())}
+  >
     <span class="chev" class:open={expanded}>▸</span>
     <span>Диагностика</span>
     {#if !loading && entries.some((e) => e.status !== "ok")}
@@ -65,7 +72,7 @@
     >
       <RefreshCw size={12} strokeWidth={2} />
     </button>
-  </button>
+  </div>
   {#if expanded}
     <div class="box">
       {#if loading}
@@ -108,21 +115,17 @@
 <style>
   .wrap {
     position: relative;
-    background: var(--card);
-    backdrop-filter: blur(10px);
-    border: 0.5px solid var(--border);
-    border-radius: 12px;
+    background: var(--fn-card);
+    border: 1px solid var(--fn-card-border);
+    border-radius: 16px;
     padding: 4px 14px;
-    margin-bottom: 10px;
   }
   .head {
     width: 100%;
     display: flex;
     align-items: center;
     gap: 6px;
-    background: none;
-    border: none;
-    color: var(--text-2);
+    color: var(--fn-text2);
     font-size: 12px;
     font-weight: 600;
     padding: 10px 0;
@@ -132,7 +135,7 @@
     display: inline-block;
     transition: transform 0.15s ease;
     font-size: 9px;
-    color: var(--text-muted);
+    color: var(--fn-text-muted);
   }
   .chev.open {
     transform: rotate(90deg);
@@ -153,13 +156,13 @@
     display: grid;
     place-items: center;
     border-radius: 7px;
-    background: rgba(127, 119, 221, 0.14);
+    background: var(--fn-card);
     border: none;
-    color: var(--text-icon);
+    color: var(--fn-icon);
     cursor: pointer;
   }
   .refresh-btn:hover {
-    background: rgba(127, 119, 221, 0.28);
+    background: var(--fn-dropdown-hover-bg);
   }
   .refresh-btn.busy :global(svg) {
     animation: spin 1s linear infinite;

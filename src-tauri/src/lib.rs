@@ -115,7 +115,6 @@ pub fn run() {
             commands::set_mode,
             commands::get_diagnostics,
             commands::run_diagnostic_fix,
-            commands::get_strategy_history,
         ])
         .run(tauri::generate_context!())
         .expect("error while running FN");

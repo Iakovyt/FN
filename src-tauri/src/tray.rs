@@ -1,9 +1,9 @@
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Manager};
 
 use crate::state::AppState;
-use crate::{proc, strategy, tgws, zapret};
+use crate::{commands, proc, tgws, zapret};
 
 const TRAY_ID: &str = "fn-tray";
 
@@ -35,8 +35,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
     let tgws = MenuItemBuilder::with_id("toggle_tgws", "TGWS: вкл/выкл").build(app)?;
     let hydra_rescan =
         MenuItemBuilder::with_id("hydra_rescan", "Пересканировать стратегии").build(app)?;
-    let hydra_history =
-        MenuItemBuilder::with_id("hydra_history", "История переключений").build(app)?;
     let quit = MenuItemBuilder::with_id("quit", "Выход").build(app)?;
 
     let menu = MenuBuilder::new(app)
@@ -46,7 +44,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
         .item(&tgws)
         .separator()
         .item(&hydra_rescan)
-        .item(&hydra_history)
         .separator()
         .item(&quit)
         .build()?;
@@ -87,7 +84,7 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
             "hydra_rescan" => {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    match strategy::benchmark::run_default_rescan(&app).await {
+                    match commands::run_hydra_rescan(&app).await {
                         Ok(s) => proc::log(
                             &app,
                             "zapret",
@@ -100,10 +97,6 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
                         ),
                     }
                 });
-            }
-            "hydra_history" => {
-                show_main(app);
-                let _ = app.emit("open-history-request", ());
             }
             "quit" => {
                 // The only real exit path: stop modules, then terminate.

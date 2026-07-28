@@ -28,6 +28,8 @@
         current = "";
       }),
       await api.onBenchmarkProgress((p) => {
+        clearTimeout(hideTimer);
+        visible = true;
         total = p.total;
         tested = p.tested;
         current = p.current;
@@ -61,27 +63,25 @@
 <style>
   .bench {
     position: relative;
-    background: var(--card-stats);
-    backdrop-filter: blur(10px);
-    border: 0.5px solid var(--border-soft);
-    border-radius: 12px;
+    background: var(--fn-card);
+    border: 1px solid var(--fn-card-border);
+    border-radius: 16px;
     padding: 10px 14px;
-    margin-bottom: 10px;
   }
   .bench-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    color: var(--text-2);
+    color: var(--fn-text2);
     font-size: 11.5px;
     margin-bottom: 6px;
   }
   .count {
-    background: rgba(127, 119, 221, 0.18);
+    background: rgba(74, 222, 128, 0.12);
     border-radius: 10px;
     padding: 1px 7px;
     font-size: 10px;
-    color: var(--text-muted);
+    color: var(--fn-text-muted);
   }
   .bar-track {
     height: 5px;
@@ -92,12 +92,12 @@
   .bar-fill {
     height: 100%;
     border-radius: 3px;
-    background: linear-gradient(90deg, var(--accent-2), var(--accent));
+    background: var(--fn-accent-grad);
     transition: width 0.25s ease;
   }
   .current {
     margin-top: 6px;
-    color: var(--text-muted);
+    color: var(--fn-text-muted);
     font-size: 10px;
     overflow: hidden;
     text-overflow: ellipsis;

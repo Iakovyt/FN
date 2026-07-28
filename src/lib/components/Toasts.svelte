@@ -39,10 +39,10 @@
     padding: 9px 11px;
     border-radius: 10px;
     font-size: 11.5px;
-    color: var(--text);
-    background: rgba(20, 22, 40, 0.92);
+    color: var(--fn-toast-text);
+    background: var(--fn-toast-bg);
     backdrop-filter: blur(12px);
-    border: 0.5px solid var(--border);
+    border: 1px solid var(--fn-toast-border);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
     cursor: pointer;
     animation: slide 0.18s ease;

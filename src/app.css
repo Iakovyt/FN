@@ -1,20 +1,5 @@
 :root {
-  --bg: #0a0e1a;
-  --bg-deep: #05060c;
-  --card: rgba(255, 255, 255, 0.05);
-  --card-stats: rgba(255, 255, 255, 0.04);
-  --border: rgba(127, 119, 221, 0.25);
-  --border-soft: rgba(127, 119, 221, 0.2);
-  --border-input: rgba(127, 119, 221, 0.3);
-  --accent: #7f77dd;
-  --accent-2: #4a3fb5;
-  --green: #5dcaa5;
-  --green-soft: #9fe1cb;
-  --text: #e8e6fb;
-  --text-2: #c9c6ea;
-  --text-muted: #8b86b8;
-  --text-icon: #b5aef2;
-  --danger: #e06d7a;
+  color-scheme: dark light;
 }
 
 * {
@@ -25,40 +10,82 @@ html,
 body {
   margin: 0;
   padding: 0;
+  width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--bg-deep);
-  color: var(--text);
-  font-family: "Segoe UI", Roboto, sans-serif;
-  /* Disable text selection / drag-select everywhere by default. Inputs
-     re-enable it explicitly below. */
+  background: #000;
+  font-family: "Golos Text", "Segoe UI", sans-serif;
+  -webkit-font-smoothing: antialiased;
   user-select: none;
   -webkit-user-select: none;
-  cursor: default;
 }
 
-#app {
-  height: 100vh;
-  width: 100vw;
-  overflow: hidden;
+button,
+input,
+select {
+  font-family: inherit;
 }
 
-/* Allow selection only inside editable fields (host / port / ipset input). */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid rgba(74, 222, 128, 0.62);
+  outline-offset: 2px;
+}
+
 input,
 textarea {
   user-select: text;
   -webkit-user-select: text;
 }
 
-/* Thin, on-theme scrollbar for the log panel. */
+#app {
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+}
+
+@keyframes fn-window-wash {
+  0%,
+  100% {
+    background-position: 0% 0%, 100% 100%, 0 0;
+  }
+  50% {
+    background-position: 35% 30%, 65% 70%, 0 0;
+  }
+}
+
+.fn-window-bg {
+  background-size: 200% 200%, 220% 220%, 100% 100%;
+  background-position: 0% 0%, 100% 100%, 0 0;
+  animation: fn-window-wash 16s ease-in-out infinite;
+}
+
+.fn-scroll-dark {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.18) transparent;
+}
+
+.fn-scroll-light {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(16, 20, 18, 0.2) transparent;
+}
+
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
 }
-::-webkit-scrollbar-thumb {
-  background: rgba(127, 119, 221, 0.35);
-  border-radius: 6px;
-}
+
 ::-webkit-scrollbar-track {
   background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.18);
+  border-radius: 10px;
+}
+
+.fn-scroll-light::-webkit-scrollbar-thumb {
+  background: rgba(16, 20, 18, 0.2);
 }

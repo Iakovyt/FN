@@ -2,52 +2,57 @@
   import { onMount, onDestroy } from "svelte";
   import type { UnlistenFn } from "@tauri-apps/api/event";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { open } from "@tauri-apps/plugin-dialog";
-  import { ChevronRight, FolderOpen } from "lucide-svelte";
+  import {
+    ArrowLeft,
+    Minus,
+    Settings,
+    Shield,
+    X,
+  } from "lucide-svelte";
   import ZapretCard from "./lib/components/ZapretCard.svelte";
   import TgwsCard from "./lib/components/TgwsCard.svelte";
   import AutostartRow from "./lib/components/AutostartRow.svelte";
   import StatsBar from "./lib/components/StatsBar.svelte";
   import StatusCard from "./lib/components/StatusCard.svelte";
   import BenchmarkProgress from "./lib/components/BenchmarkProgress.svelte";
-  import HistoryTimeline from "./lib/components/HistoryTimeline.svelte";
-  import DiagnosticsPanel from "./lib/components/DiagnosticsPanel.svelte";
   import Toasts from "./lib/components/Toasts.svelte";
   import { toasts, appStart } from "./lib/stores";
+  import { THEMES, THEME_KEYS, themeToCssVars, type ThemeKey } from "./lib/theme";
   import * as api from "./lib/api";
   import type { AppConfig, StrategyInfo, Stats, ActiveStrategyInfo } from "./lib/types";
+
+  let screen: "main" | "settings" = "main";
+  let themeKey: ThemeKey = "green";
+  $: theme = THEMES[themeKey];
+  $: cssVars = themeToCssVars(theme);
 
   let config: AppConfig = {
     zapret: { strategyId: "auto", folderPath: null, gamingMode: false, autoUpdate: true, autoIpset: true, enabled: false },
     tgws: { host: "127.0.0.1", port: 2222, secret: "", enabled: false },
   };
-  let strategies: StrategyInfo[] = [];
+  let strategies: StrategyInfo[] = [
+    { id: "auto", name: "Авто-подбор (рекомендуется)", gaming: false, auto: true },
+  ];
   let zapretRunning = false;
   let tgwsRunning = false;
   let zapretBusy = false;
   let tgwsBusy = false;
-  let folderBusy = false;
   let autostartEnabled = false;
   let autostartBusy = false;
   let zapretLogs: string[] = [];
   let tgwsLogs: string[] = [];
-
   let stats: Stats = { activeModules: 0, trafficBytesPerSec: 0, uptimeSecs: 0 };
-
   let activeStrategy: ActiveStrategyInfo | null = null;
   let rescanBusy = false;
-  let historyPanel: HistoryTimeline;
+  let hydraError: string | null = null;
 
   const MAX_LOG = 20;
   const unlisteners: UnlistenFn[] = [];
   let uptimeTimer: ReturnType<typeof setInterval>;
-
-  $: anyActive = zapretRunning || tgwsRunning;
-
-  // Custom window controls (native decorations are disabled).
-  const appWindow = getCurrentWindow();
-  const minimizeWindow = () => appWindow.minimize();
-  const hideToTray = () => appWindow.hide(); // keeps modules running in the tray
+  const appWindow =
+    typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+      ? getCurrentWindow()
+      : null;
 
   function errText(e: unknown): string {
     if (typeof e === "string") return e;
@@ -61,80 +66,65 @@
     } catch (e) {
       toasts.error(`Не удалось загрузить конфиг: ${errText(e)}`);
     }
-
     try {
       autostartEnabled = await api.getAutostart();
     } catch (e) {
       toasts.error(`Автозапуск: ${errText(e)}`);
     }
 
-    // Event wiring.
     unlisteners.push(
       await api.onModuleStatus((s) => {
-        if (s.module === "zapret") {
-          zapretRunning = s.running;
-        } else {
-          tgwsRunning = s.running;
-        }
+        if (s.module === "zapret") zapretRunning = s.running;
+        else tgwsRunning = s.running;
       }),
       await api.onLogLine((l) => {
-        if (l.module === "zapret") {
-          zapretLogs = [...zapretLogs, l.line].slice(-MAX_LOG);
-        } else {
-          tgwsLogs = [...tgwsLogs, l.line].slice(-MAX_LOG);
-        }
+        if (l.module === "zapret") zapretLogs = [...zapretLogs, l.line].slice(-MAX_LOG);
+        else tgwsLogs = [...tgwsLogs, l.line].slice(-MAX_LOG);
       }),
       await api.onStats((s) => (stats = s)),
       await api.onToast((t) => toasts.fromPayload(t)),
       await api.onStrategySwitched((p) => {
+        rescanBusy = false;
+        hydraError = null;
+        zapretRunning = true;
         toasts.success(`Hydra: активирована «${p.name}»`);
         refreshActiveStrategy();
       }),
-      await api.onStrategyDegraded((p) => {
-        toasts.error(`Hydra: деградация «${p.name}», пересканирую…`);
+      await api.onStrategyDegraded((p) => toasts.error(`Hydra: деградация «${p.name}», пересканирую…`)),
+      await api.onBenchmarkStarted(() => {
+        rescanBusy = true;
+        hydraError = null;
       }),
-      await api.onBenchmarkExhausted(() => {
-        toasts.error("Hydra: не удалось найти рабочую стратегию");
+      await api.onBenchmarkProgress(() => {
+        rescanBusy = true;
+        hydraError = null;
       }),
-      await api.onNoAlternativeFound((p) => {
-        toasts.info(`Hydra: «${p.strategy}» остаётся лучшим вариантом`);
+      await api.onBenchmarkExhausted((p) => {
+        rescanBusy = false;
+        hydraError = p.message;
       }),
-      await api.onOpenHistoryRequest(() => historyPanel?.open()),
+      await api.onNoAlternativeFound((p) => toasts.info(`Hydra: «${p.strategy}» остаётся лучшим вариантом`)),
     );
 
-    api
-      .getActiveStrategy()
-      .then((s) => (activeStrategy = s))
-      .catch((e) => toasts.error(`Hydra: ${errText(e)}`));
-
-    const [savedZapretLogs, savedTgwsLogs] = await Promise.all([
-      api.getLogs("zapret"),
-      api.getLogs("tgws"),
-    ]);
+    api.getActiveStrategy().then((s) => (activeStrategy = s)).catch((e) => toasts.error(`Hydra: ${errText(e)}`));
+    const [savedZapretLogs, savedTgwsLogs] = await Promise.all([api.getLogs("zapret"), api.getLogs("tgws")]);
     zapretLogs = savedZapretLogs.slice(-MAX_LOG);
     tgwsLogs = savedTgwsLogs.slice(-MAX_LOG);
+    api.listStrategies().then((s) => (strategies = s)).catch((e) => toasts.error(`Стратегии: ${errText(e)}`));
+    api.ensureZapretInstalled().then((st) => {
+      if (!st.installed) toasts.info(st.stage);
+    }).catch((e) => toasts.error(`Установка zapret: ${errText(e)}`));
 
-    // Load strategies + bootstrap zapret binaries in the background.
-    api
-      .listStrategies()
-      .then((s) => (strategies = s))
-      .catch((e) => toasts.error(`Стратегии: ${errText(e)}`));
-
-    api
-      .ensureZapretInstalled()
-      .then((st) => {
-        if (!st.installed) toasts.info(st.stage);
-      })
-      .catch((e) => toasts.error(`Установка zapret: ${errText(e)}`));
-
-    // Local uptime fallback so the counter moves even between backend ticks.
     uptimeTimer = setInterval(() => {
       const local = Math.floor((Date.now() - appStart) / 1000);
       if (local > stats.uptimeSecs) stats = { ...stats, uptimeSecs: local };
     }, 1000);
   });
 
-  // ---- Hydra handlers -----------------------------------------------------
+  onDestroy(() => {
+    unlisteners.forEach((u) => u());
+    clearInterval(uptimeTimer);
+  });
 
   async function refreshActiveStrategy() {
     try {
@@ -147,22 +137,17 @@
   async function rescan() {
     if (rescanBusy) return;
     rescanBusy = true;
+    hydraError = null;
     try {
       await api.triggerRescan();
       await refreshActiveStrategy();
     } catch (e) {
-      toasts.error(`Hydra: ${errText(e)}`);
+      hydraError = errText(e);
+      toasts.error(`Автоподбор: ${hydraError}`);
     } finally {
       rescanBusy = false;
     }
   }
-
-  onDestroy(() => {
-    unlisteners.forEach((u) => u());
-    clearInterval(uptimeTimer);
-  });
-
-  // ---- Zapret handlers --------------------------------------------------
 
   async function toggleZapret(on: boolean) {
     zapretBusy = true;
@@ -179,7 +164,7 @@
       config.zapret.enabled = on;
     } catch (e) {
       toasts.error(errText(e));
-      zapretRunning = !on ? zapretRunning : false;
+      if (on) zapretRunning = false;
     } finally {
       zapretBusy = false;
     }
@@ -187,12 +172,12 @@
 
   async function changeStrategy(id: string) {
     config.zapret.strategyId = id;
-    config = config; // force Svelte to see the nested change
+    config = config;
     try {
       await api.setStrategy(id);
       if (zapretRunning) {
         zapretBusy = true;
-        await api.zapretStart(id); // backend restarts with the new strategy
+        await api.zapretStart(id);
         toasts.success("Стратегия применена");
       }
     } catch (e) {
@@ -250,34 +235,6 @@
       zapretBusy = false;
     }
   }
-
-  async function selectZapretFolder() {
-    if (folderBusy) return;
-    folderBusy = true;
-    try {
-      const selected = await open({
-        directory: true,
-        multiple: false,
-        title: "Выберите папку Запрета",
-      });
-      if (typeof selected !== "string") return;
-      const result = await api.setZapretFolder(selected);
-      strategies = result.strategies;
-      config.zapret.folderPath = result.folderPath;
-      config.zapret.strategyId = result.strategyId;
-      config.zapret.enabled = false;
-      config = config;
-      zapretRunning = false;
-      const count = result.strategies.filter((strategy) => !strategy.auto).length;
-      toasts.success(`Найдено стратегий: ${count}`);
-    } catch (e) {
-      toasts.error(errText(e));
-    } finally {
-      folderBusy = false;
-    }
-  }
-
-  // ---- TGWS handlers ----------------------------------------------------
 
   async function toggleTgws(on: boolean) {
     tgwsBusy = true;
@@ -337,11 +294,7 @@
     try {
       await api.setAutostart(enabled);
       autostartEnabled = enabled;
-      if (enabled) {
-        toasts.success("Автозапуск включён");
-      } else {
-        toasts.info("Автозапуск отключён");
-      }
+      enabled ? toasts.success("Автозапуск включён") : toasts.info("Автозапуск отключён");
     } catch (e) {
       toasts.error(errText(e));
     } finally {
@@ -350,288 +303,261 @@
   }
 </script>
 
-<main class="app">
-  <div class="glow1"></div>
-  <div class="glow2"></div>
+<main class="fn-page">
+  <section class="fn-window fn-window-bg {themeKey}" style={cssVars}>
+    <header class="fn-titlebar" data-tauri-drag-region>
+      <div class="fn-brand" data-tauri-drag-region>
+        <span class="fn-brand-icon"><Shield size={13} strokeWidth={2} /></span>
+        <span class="fn-brand-name">FN</span>
+      </div>
+      <div class="fn-titlebar-actions">
+        <button class="fn-icon-btn" class:active={screen === "settings"} title="Настройки" on:click={() => (screen = "settings")}><Settings size={15} strokeWidth={1.8} /></button>
+        <button class="fn-icon-btn" title="Свернуть" on:click={() => appWindow?.minimize()}><Minus size={14} strokeWidth={2} /></button>
+        <button class="fn-icon-btn close" title="Свернуть в трей" on:click={() => appWindow?.hide()}><X size={14} strokeWidth={2} /></button>
+      </div>
+    </header>
 
-  <header class="titlebar" data-tauri-drag-region>
-    <div class="logo" data-tauri-drag-region>🛡</div>
-    <span class="title" data-tauri-drag-region>FN</span>
-    {#if anyActive}
-      <span class="badge" data-tauri-drag-region><span class="dot"></span>активна</span>
+    {#if screen === "main"}
+      <StatsBar
+        activeModules={stats.activeModules}
+        trafficBytesPerSec={stats.trafficBytesPerSec}
+        uptimeSecs={stats.uptimeSecs}
+      />
     {/if}
-    <div class="win-controls">
-      <button class="win-btn" title="Свернуть" on:click={minimizeWindow} aria-label="Свернуть">
-        <svg width="10" height="10" viewBox="0 0 10 10"><line x1="1" y1="5" x2="9" y2="5" /></svg>
-      </button>
-      <button class="win-btn close" title="Свернуть в трей" on:click={hideToTray} aria-label="Закрыть">
-        <svg width="10" height="10" viewBox="0 0 10 10">
-          <line x1="1" y1="1" x2="9" y2="9" /><line x1="9" y1="1" x2="1" y2="9" />
-        </svg>
-      </button>
+
+    <div class="fn-scroll-area {theme.scrollClass}">
+      {#if screen === "main"}
+        <ZapretCard
+          config={config.zapret}
+          {strategies}
+          running={zapretRunning}
+          busy={zapretBusy}
+          logs={zapretLogs}
+          on:toggle={(e) => toggleZapret(e.detail)}
+          on:strategy={(e) => changeStrategy(e.detail)}
+          on:gaming={(e) => setGaming(e.detail)}
+          on:autoUpdate={(e) => setAutoUpdate(e.detail)}
+          on:autoIpset={(e) => setAutoIpset(e.detail)}
+          on:addEntry={(e) => addZapretEntry(e.detail)}
+        />
+        <TgwsCard
+          config={config.tgws}
+          running={tgwsRunning}
+          busy={tgwsBusy}
+          on:toggle={(e) => toggleTgws(e.detail)}
+          on:endpoint={(e) => setEndpoint(e.detail.host, e.detail.port)}
+          on:openTelegram={openTelegram}
+          on:refreshSecret={refreshTgwsSecret}
+        />
+      {:else}
+        <div class="settings-header">
+          <button class="back-btn" title="Назад" on:click={() => (screen = "main")}><ArrowLeft size={15} strokeWidth={2} /></button>
+          <span>Настройки</span>
+        </div>
+
+        <section class="settings-card">
+          <span class="section-label">Тема</span>
+          <div class="theme-row">
+            {#each THEME_KEYS as key}
+              <button class:active={key === themeKey} on:click={() => (themeKey = key)}>{THEMES[key].label}</button>
+            {/each}
+          </div>
+        </section>
+
+        <StatusCard strategy={activeStrategy} busy={rescanBusy} error={hydraError} on:rescan={rescan} />
+        <BenchmarkProgress />
+
+        <AutostartRow enabled={autostartEnabled} busy={autostartBusy} on:change={(e) => toggleAutostart(e.detail)} />
+
+        <section class="settings-card paths">
+          <span class="section-label">Данные приложения</span>
+          <code>%APPDATA%\FN\config.json</code><small>настройки и TGWS secret</small>
+          <code>%APPDATA%\FN\zapret</code><small>стратегии и списки Запрета</small>
+          <code>%APPDATA%\FN\tgws</code><small>headless TGWS Proxy</small>
+        </section>
+
+        <section class="settings-card about">
+          <strong>О приложении</strong>
+          <span>FN 0.5.7 · Tauri + Rust + Svelte</span>
+          <small>Использует Zapret 1.10.0 и TGWS Proxy от Flowseal, WinDivert, Microsoft Visual C++ Runtime и WebView2.</small>
+        </section>
+
+      {/if}
     </div>
-  </header>
-
-  <div class="content">
-    <StatusCard
-      strategy={activeStrategy}
-      busy={rescanBusy}
-      on:rescan={rescan}
-    />
-    <BenchmarkProgress />
-
-    <ZapretCard
-      config={config.zapret}
-      {strategies}
-      running={zapretRunning}
-      busy={zapretBusy}
-      logs={zapretLogs}
-      on:toggle={(e) => toggleZapret(e.detail)}
-      on:strategy={(e) => changeStrategy(e.detail)}
-      on:gaming={(e) => setGaming(e.detail)}
-      on:autoUpdate={(e) => setAutoUpdate(e.detail)}
-      on:autoIpset={(e) => setAutoIpset(e.detail)}
-      on:addEntry={(e) => addZapretEntry(e.detail)}
-    />
-
-    <TgwsCard
-      config={config.tgws}
-      running={tgwsRunning}
-      busy={tgwsBusy}
-      logs={tgwsLogs}
-      on:toggle={(e) => toggleTgws(e.detail)}
-      on:endpoint={(e) => setEndpoint(e.detail.host, e.detail.port)}
-      on:openTelegram={openTelegram}
-      on:refreshSecret={refreshTgwsSecret}
-    />
-
-    <StatsBar
-      activeModules={stats.activeModules}
-      trafficBytesPerSec={stats.trafficBytesPerSec}
-      uptimeSecs={stats.uptimeSecs}
-    />
-
-    <button
-      class="folder-action"
-      class:busy={folderBusy}
-      type="button"
-      disabled={folderBusy}
-      on:click={selectZapretFolder}
-    >
-      <span class="folder-icon"><FolderOpen size={17} strokeWidth={1.8} /></span>
-      <span class="folder-copy">
-        <strong>Выбрать папку Запрета</strong>
-        <small>{config.zapret.folderPath || "%APPDATA%\\FN\\zapret"}</small>
-      </span>
-      <ChevronRight class="folder-chevron" size={16} strokeWidth={1.8} />
-    </button>
-
-    <AutostartRow enabled={autostartEnabled} busy={autostartBusy} on:change={(e) => toggleAutostart(e.detail)} />
-
-    <HistoryTimeline bind:this={historyPanel} limit={20} />
-    <DiagnosticsPanel />
-  </div>
-
-  <Toasts />
+    <Toasts />
+  </section>
 </main>
 
 <style>
-  .app {
-    width: 380px;
+  .fn-page {
+    width: 100%;
     height: 100vh;
-    background: var(--bg);
-    position: relative;
     overflow: hidden;
     display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #000;
+    font-family: "Golos Text", "Segoe UI", sans-serif;
+    transition: background 0.3s ease;
+  }
+  .fn-window {
+    width: 100%;
+    height: 100%;
+    display: flex;
     flex-direction: column;
+    overflow: hidden;
+    background-image: var(--fn-window-bg);
+    border: 1px solid var(--fn-window-border);
+    border-radius: 22px;
+    color: var(--fn-text);
+    clip-path: inset(0 round 22px);
+    transform: translateZ(0);
+    isolation: isolate;
+    backface-visibility: hidden;
   }
-  .glow1 {
-    position: absolute;
-    top: -60px;
-    right: -60px;
-    width: 200px;
-    height: 200px;
-    background: #6d5ae6;
-    opacity: 0.18;
-    border-radius: 50%;
-    pointer-events: none;
+  .fn-titlebar {
+    height: 46px;
+    flex: 0 0 46px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0 10px 0 14px;
+    border-bottom: 1px solid var(--fn-divider);
+    user-select: none;
   }
-  .glow2 {
-    position: absolute;
-    bottom: -80px;
-    left: -40px;
-    width: 180px;
-    height: 180px;
-    background: #3a2f8f;
-    opacity: 0.15;
-    border-radius: 50%;
-    pointer-events: none;
-  }
-  /* ---- Custom draggable title bar (replaces native decorations) ---- */
-  .titlebar {
-    position: relative;
-    z-index: 5;
-    flex-shrink: 0;
-    height: 42px;
+  .fn-brand {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 0 6px 0 14px;
-    border-bottom: 0.5px solid rgba(127, 119, 221, 0.12);
-    -webkit-user-select: none;
-    user-select: none;
   }
-  .logo {
-    width: 26px;
-    height: 26px;
-    border-radius: 8px;
-    background: linear-gradient(135deg, #7f77dd, #4a3fb5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
+  .fn-brand-icon {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    background: var(--fn-accent-grad);
     color: #fff;
-    font-size: 13px;
-    flex-shrink: 0;
-    box-shadow: 0 2px 8px rgba(127, 119, 221, 0.35);
+    display: grid;
+    place-items: center;
   }
-  .title {
-    color: var(--text);
-    font-size: 13px;
-    font-weight: 600;
-    letter-spacing: 1px;
+  .fn-brand-name {
+    font-family: "Unbounded", "Segoe UI", sans-serif;
+    font-weight: 700;
+    font-size: 14px;
+    letter-spacing: 0.2px;
   }
-  .badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    background: rgba(29, 158, 117, 0.15);
-    border: 0.5px solid rgba(93, 202, 165, 0.3);
-    padding: 3px 9px;
-    border-radius: 20px;
-    color: var(--green-soft);
-    font-size: 11px;
-    margin-left: 6px;
-  }
-  .dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: var(--green);
-    box-shadow: 0 0 6px var(--green);
-  }
-  .win-controls {
-    margin-left: auto;
+  .fn-titlebar-actions {
     display: flex;
-    align-items: center;
     gap: 2px;
   }
-  .win-btn {
-    width: 30px;
+  .fn-icon-btn,
+  .back-btn {
+    width: 28px;
     height: 28px;
-    border: none;
-    background: transparent;
+    border: 0;
     border-radius: 7px;
-    color: var(--text-muted);
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    display: grid;
+    place-items: center;
+    color: var(--fn-icon);
+    background: transparent;
     cursor: pointer;
-    transition: background 0.12s ease, color 0.12s ease;
   }
-  .win-btn svg {
-    stroke: currentColor;
-    stroke-width: 1.3;
-    stroke-linecap: round;
+  .fn-icon-btn:hover,
+  .fn-icon-btn.active,
+  .back-btn:hover {
+    background: var(--fn-icon-hover-bg);
+    color: var(--fn-text);
   }
-  .win-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--text);
+  .fn-icon-btn.close:hover {
+    background: rgba(244, 63, 94, 0.18);
+    color: #fb7185;
   }
-  .win-btn.close:hover {
-    background: rgba(224, 109, 122, 0.85);
-    color: #fff;
+  .fn-icon-btn:focus-visible,
+  .back-btn:focus-visible {
+    outline: none;
   }
-
-  /* ---- Scrollable content area with smooth scrolling ---- */
-  .content {
-    position: relative;
-    z-index: 1;
+  .fn-scroll-area {
     flex: 1;
     min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
-    padding: 14px 16px 16px;
+    padding: 14px 16px 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
     overscroll-behavior: contain;
-    scroll-behavior: smooth;
-    scrollbar-gutter: stable;
   }
-  .folder-action {
-    width: 100%;
-    min-height: 54px;
-    margin-top: 10px;
-    padding: 8px 11px;
+  .settings-header {
     display: flex;
     align-items: center;
-    gap: 10px;
-    border: 1px solid rgba(127, 119, 221, 0.2);
-    border-radius: 7px;
-    background: rgba(255, 255, 255, 0.035);
-    color: var(--text-2);
-    cursor: pointer;
-    text-align: left;
-    transition: background 0.16s ease, border-color 0.16s ease, transform 0.16s ease;
+    gap: 8px;
+    font-family: "Unbounded", "Segoe UI", sans-serif;
+    font-weight: 700;
+    font-size: 15px;
   }
-  .folder-action:hover:not(:disabled) {
-    background: rgba(127, 119, 221, 0.1);
-    border-color: rgba(127, 119, 221, 0.38);
+  .settings-card {
+    border-radius: 16px;
+    background: var(--fn-card);
+    border: 1px solid var(--fn-card-border);
+    padding: 14px 16px;
   }
-  .folder-action:active:not(:disabled) {
-    transform: translateY(1px);
+  .section-label {
+    display: block;
+    margin-bottom: 10px;
+    color: var(--fn-text-muted);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
   }
-  .folder-action:focus-visible {
-    outline: 2px solid rgba(127, 119, 221, 0.65);
-    outline-offset: 2px;
-  }
-  .folder-action:disabled {
-    cursor: wait;
-    opacity: 0.65;
-  }
-  .folder-icon {
-    width: 32px;
-    height: 32px;
-    flex: 0 0 32px;
-    display: grid;
-    place-items: center;
-    border-radius: 7px;
-    color: var(--text-icon);
-    background: rgba(127, 119, 221, 0.12);
-  }
-  .folder-copy {
-    min-width: 0;
+  .theme-row {
     display: flex;
+    gap: 6px;
+  }
+  .theme-row button {
     flex: 1;
+    padding: 8px 6px;
+    border-radius: 8px;
+    border: 1px solid var(--fn-input-border);
+    background: var(--fn-input);
+    color: var(--fn-text2);
+    font: inherit;
+    font-size: 11.5px;
+    cursor: pointer;
+  }
+  .theme-row button.active {
+    background: var(--fn-accent-grad);
+    color: #052e12;
+    border-color: transparent;
+    font-weight: 700;
+  }
+  .paths {
+    display: flex;
     flex-direction: column;
-    gap: 2px;
   }
-  .folder-copy strong {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-2);
+  .paths code {
+    color: var(--fn-text2);
+    font-size: 11.5px;
   }
-  .folder-copy small {
-    overflow: hidden;
-    color: var(--text-muted);
-    font-size: 10px;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+  .paths small {
+    color: var(--fn-text-muted);
+    font-size: 11px;
+    margin: 2px 0 10px;
   }
-  :global(.folder-chevron) {
-    flex: 0 0 auto;
-    color: var(--text-muted);
-    transition: transform 0.16s ease, color 0.16s ease;
+  .paths small:last-child {
+    margin-bottom: 0;
   }
-  .folder-action:hover:not(:disabled) :global(.folder-chevron) {
-    color: var(--text-icon);
-    transform: translateX(2px);
+  .about {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 13px;
+  }
+  .about span {
+    color: var(--fn-text-muted);
+    font-size: 11.5px;
+  }
+  .about small {
+    color: var(--fn-text-faint);
+    font-size: 11px;
+    line-height: 1.5;
   }
 </style>

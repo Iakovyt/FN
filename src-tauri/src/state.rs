@@ -129,7 +129,7 @@ impl AppState {
     }
 
     pub fn active_modules(&self) -> u32 {
-        (self.zapret_running() as u32) + (self.tgws_running() as u32)
+        ((self.zapret_running() || self.hydra_running()) as u32) + (self.tgws_running() as u32)
     }
 
     pub fn uptime_secs(&self) -> u64 {

@@ -93,15 +93,6 @@ export interface ActiveStrategyInfo {
   lastTestedAt: number | null;
 }
 
-export interface HistoryEntry {
-  id: number;
-  strategyId: string;
-  strategyName: string;
-  event: string;
-  detail: string | null;
-  occurredAt: number;
-}
-
 export type DiagnosticStatus = "ok" | "warn" | "fail";
 
 export interface DiagnosticEntry {
@@ -129,6 +120,10 @@ export interface BenchmarkProgressPayload {
   tested: number;
   total: number;
   current: string;
+}
+
+export interface BenchmarkExhaustedPayload {
+  message: string;
 }
 
 export interface NoAlternativeFoundPayload {

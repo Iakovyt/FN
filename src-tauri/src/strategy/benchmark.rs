@@ -241,7 +241,10 @@ async fn spawn_with_hostlist(
     std::fs::write(&hostlist_path, target_hosts.join("\n"))?;
 
     let args = winws_mapper::build_winws_args(&strategy.params, target_hosts, &hostlist_path);
-    let winws = WinwsHandle::spawn(app, "hydra", &paths.winws(), &args, &paths.root)?;
+    // Hydra is part of the Zapret module in the UI. Route child output to the
+    // Zapret log ring instead of an unknown module that the frontend would
+    // otherwise misclassify as TGWS output.
+    let winws = WinwsHandle::spawn(app, "zapret", &paths.winws(), &args, &paths.root)?;
     Ok((winws, hostlist_path))
 }
 
@@ -263,16 +266,27 @@ async fn bench_one(
     strategy: &Strategy,
     probes: &[&BenchTarget],
     target_hosts: &[String],
-) -> f64 {
-    let mut handle = match apply_strategy_isolated(app, strategy, target_hosts).await {
-        Ok(h) => h,
-        Err(_) => return 0.0,
-    };
+) -> AppResult<f64> {
+    let mut handle = apply_strategy_isolated(app, strategy, target_hosts)
+        .await
+        .map_err(|error| {
+            AppError::Msg(format!("не удалось запустить «{}»: {error}", strategy.name))
+        })?;
     tokio::time::sleep(SETTLE_TIME).await;
 
     if !handle.is_running() {
         handle.teardown();
-        return 0.0;
+        let detail = app
+            .state::<AppState>()
+            .zapret_log
+            .snapshot()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| "winws.exe завершился сразу после запуска".into());
+        return Err(AppError::Msg(format!(
+            "стратегия «{}» не запустилась: {detail}",
+            strategy.name
+        )));
     }
 
     let mut successes = 0usize;
@@ -294,7 +308,7 @@ async fn bench_one(
     }
 
     handle.teardown();
-    score_from(successes, attempts, &latencies)
+    Ok(score_from(successes, attempts, &latencies))
 }
 
 /// Runs a synchronous DB operation with the lock scoped to just this call —
@@ -376,10 +390,12 @@ pub async fn run_benchmark(
                 .map(|strategy| (strategy, active_targets))
         })
     };
+    crate::proc::emit_status(app, "zapret", false);
 
     let _ = app.emit("benchmark_started", json!({ "pool_size": pool.len() }));
 
     let mut best: Option<(Strategy, f64)> = None;
+    let mut failures = Vec::new();
 
     for (index, strategy) in pool.iter().enumerate() {
         let _ = app.emit(
@@ -387,16 +403,33 @@ pub async fn run_benchmark(
             json!({ "tested": index, "total": pool.len(), "current": strategy.name }),
         );
 
-        let score = bench_one(app, strategy, &probes, &target_hosts).await;
+        let result = bench_one(app, strategy, &probes, &target_hosts).await;
+        let (score, history_detail) = match result {
+            Ok(score) => (score, format!("score={score:.3}")),
+            Err(error) => {
+                let message = error.to_string();
+                crate::proc::log(
+                    app,
+                    "zapret",
+                    format!("Hydra: «{}»: {message}", strategy.name),
+                );
+                failures.push(format!("{}: {message}", strategy.name));
+                (0.0, format!("error={message}"))
+            }
+        };
         let _ = with_db(app, |conn| {
             crate::strategy::update_score(conn, &strategy.id, score)?;
             crate::strategy::record_history(
                 conn,
                 &strategy.id,
                 "benchmark_result",
-                Some(&format!("score={score:.3}")),
+                Some(&history_detail),
             )
         });
+        let _ = app.emit(
+            "benchmark_progress",
+            json!({ "tested": index + 1, "total": pool.len(), "current": strategy.name }),
+        );
 
         if best.as_ref().map_or(true, |(_, b)| score > *b) {
             best = Some((strategy.clone(), score));
@@ -432,9 +465,17 @@ pub async fn run_benchmark(
         _ => {
             if let Some((previous, previous_targets)) = previous_hydra.as_ref() {
                 let _ = activate_in_production(app, previous, previous_targets).await;
+            } else {
+                crate::proc::emit_status(app, "zapret", false);
             }
-            let _ = app.emit("benchmark_exhausted", json!({}));
-            Err(AppError::NoWorkingStrategy)
+            let message = failures.last().map_or_else(
+                || {
+                    "Все стратегии проверены, но Discord и YouTube не ответили. Проверьте подключение и повторите автоподбор.".to_string()
+                },
+                |last| format!("Не удалось запустить рабочую стратегию. Последняя ошибка: {last}"),
+            );
+            let _ = app.emit("benchmark_exhausted", json!({ "message": message }));
+            Err(AppError::Msg(message))
         }
     }
 }
@@ -472,6 +513,7 @@ pub(crate) async fn activate_in_production(
     *state.hydra_active_strategy_id.lock().unwrap() = Some(strategy.id.clone());
     *state.hydra_active_target_hosts.lock().unwrap() = target_hosts.to_vec();
     crate::tray::update_tooltip(app, Some(&strategy.name));
+    crate::proc::emit_status(app, "zapret", true);
     Ok(())
 }
 

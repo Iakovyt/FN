@@ -8,7 +8,10 @@ use crate::config::{AppConfig, Mode};
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 use crate::strategies::{self, StrategyInfo};
-use crate::strategy::{self, schema::{ActiveStrategyInfo, DiagnosticEntry, HistoryEntry}};
+use crate::strategy::{
+    self,
+    schema::{ActiveStrategyInfo, DiagnosticEntry, Strategy},
+};
 use crate::tgws;
 use crate::zapret::{self, InstallStatus};
 
@@ -313,8 +316,25 @@ pub async fn trigger_rescan(app: AppHandle) -> AppResult<()> {
     // doc comment. Errors (nothing found, DB unavailable, ...) still surface
     // to the caller instead of being swallowed the way the background
     // triggers swallow-and-log them.
-    strategy::benchmark::run_default_rescan(&app).await?;
+    run_hydra_rescan(&app).await?;
     Ok(())
+}
+
+pub(crate) async fn run_hydra_rescan(app: &AppHandle) -> AppResult<Strategy> {
+    // A manual click on "Автоподбор" means the user is deliberately handing
+    // control from the classic strategy runner to Hydra. Stop the classic
+    // process first instead of returning a confusing "автоподбор пропущен".
+    if app.state::<AppState>().zapret_running() {
+        zapret::stop(app);
+        app.state::<AppState>()
+            .config
+            .lock()
+            .unwrap()
+            .zapret
+            .enabled = false;
+        save_config(app, &app.state::<AppState>())?;
+    }
+    strategy::benchmark::run_default_rescan(app).await
 }
 
 #[tauri::command]
@@ -333,13 +353,6 @@ pub async fn run_diagnostic_fix(app: AppHandle, id: String) -> AppResult<()> {
     crate::diagnostics::checks::run_fix(&app, &id)
         .await
         .map_err(AppError::Msg)
-}
-
-#[tauri::command]
-pub fn get_strategy_history(state: State<AppState>, limit: u32) -> AppResult<Vec<HistoryEntry>> {
-    let db = state.db.as_ref().ok_or_else(hydra_db_error)?;
-    let conn = db.conn.lock().unwrap();
-    strategy::get_history(&conn, limit)
 }
 
 // ---- Validation ---------------------------------------------------------

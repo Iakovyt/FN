@@ -50,7 +50,7 @@
     gap: 6px;
     background: none;
     border: none;
-    color: var(--text-muted);
+    color: var(--fn-text-muted);
     font-size: 11px;
     padding: 2px 0;
     cursor: pointer;
@@ -65,7 +65,7 @@
   }
   .count {
     margin-left: auto;
-    background: rgba(127, 119, 221, 0.18);
+    background: rgba(74, 222, 128, 0.12);
     border-radius: 10px;
     padding: 1px 7px;
     font-size: 10px;
@@ -77,20 +77,20 @@
     overscroll-behavior: contain;
     contain: content;
     background: rgba(0, 0, 0, 0.28);
-    border: 0.5px solid var(--border-soft);
+    border: 1px solid var(--fn-card-border);
     border-radius: 8px;
     padding: 7px 9px;
     font-family: "Cascadia Code", Consolas, monospace;
     font-size: 10.5px;
     line-height: 1.5;
-    color: #b8b4d8;
+    color: var(--fn-text2);
   }
   .line {
     white-space: pre-wrap;
     word-break: break-word;
   }
   .empty {
-    color: var(--text-muted);
+    color: var(--fn-text-muted);
     font-style: italic;
   }
 </style>

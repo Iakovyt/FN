@@ -442,11 +442,12 @@ mod tests {
     }
 }
 
-/// Stage 1 acceptance test: take one builtin strategy through
-/// `winws_mapper::build_winws_args` and confirm it carries the same flag
-/// values as the original `general (ALT).bat` — cross-checked against the
-/// existing, already-tested `strategies::build_batch_args`, which resolves
-/// the same file through the pre-Hydra path.
+/// Take one builtin strategy through `winws_mapper::build_winws_args` and
+/// confirm every emitted flag value comes from the original
+/// `general (ALT).bat`. Hydra intentionally omits conditional gaming legs
+/// whose `%GameFilterTCP%`/`%GameFilterUDP%` variables are only expanded by
+/// the BAT preamble, so the mapped values are a subset rather than an exact
+/// copy of the classic BAT runner's arguments.
 #[cfg(test)]
 mod fidelity {
     use super::*;
@@ -511,10 +512,11 @@ mod fidelity {
             "--hostlist-domains",
             "--dpi-desync-fakedsplit-pattern",
         ] {
-            assert_eq!(
-                value_set(&original, flag),
-                value_set(&mapped, flag),
-                "flag {flag} differs between original bat and mapped args"
+            let original_values = value_set(&original, flag);
+            let mapped_values = value_set(&mapped, flag);
+            assert!(
+                mapped_values.is_subset(&original_values),
+                "flag {flag} contains values absent from the original bat: {mapped_values:?}"
             );
         }
 
@@ -528,5 +530,29 @@ mod fidelity {
             mapped_args.contains(&expected),
             "mapped args missing byte-identical fake-tls blob"
         );
+    }
+
+    #[test]
+    fn every_builtin_maps_to_concrete_winws_arguments() {
+        let hostlist_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join("zapret")
+            .join("lists")
+            .join("hydra-target.txt");
+
+        for strategy in load_builtin_strategies() {
+            let args = build_winws_args(&strategy.params, &[], &hostlist_path);
+            assert!(
+                !args.is_empty(),
+                "{} produced an empty winws command line",
+                strategy.name
+            );
+            assert!(
+                args.iter()
+                    .all(|arg| !arg.contains('%') && !arg.contains("GameFilter")),
+                "{} still contains an unresolved BAT variable: {args:?}",
+                strategy.name
+            );
+        }
     }
 }

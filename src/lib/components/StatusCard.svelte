@@ -1,12 +1,13 @@
 <script lang="ts">
   import { createEventDispatcher, onMount, onDestroy } from "svelte";
   import type { UnlistenFn } from "@tauri-apps/api/event";
-  import { RadioTower, RefreshCw, AlertTriangle } from "lucide-svelte";
+  import { Wifi, RefreshCw, AlertTriangle } from "lucide-svelte";
   import * as api from "../api";
   import type { ActiveStrategyInfo } from "../types";
 
   export let strategy: ActiveStrategyInfo | null = null;
   export let busy = false;
+  export let error: string | null = null;
 
   const dispatch = createEventDispatcher<{ rescan: void }>();
 
@@ -26,24 +27,12 @@
 
   onDestroy(() => unlisteners.forEach((u) => u()));
 
-  function fmtScore(score: number): string {
-    return `${Math.round(score * 100)}%`;
-  }
-
-  function fmtLastTested(ts: number | null): string {
-    if (ts === null) return "ещё не проверялась";
-    const diffSecs = Math.max(0, Math.floor(Date.now() / 1000 - ts));
-    if (diffSecs < 60) return "только что";
-    if (diffSecs < 3600) return `${Math.floor(diffSecs / 60)} мин назад`;
-    if (diffSecs < 86400) return `${Math.floor(diffSecs / 3600)} ч назад`;
-    return `${Math.floor(diffSecs / 86400)} дн назад`;
-  }
 </script>
 
 <div class="card">
   <div class="card-head">
     <div class="card-head-left">
-      <span class="icon"><RadioTower size={15} strokeWidth={1.8} /></span>
+      <span class="icon"><Wifi size={15} strokeWidth={1.8} /></span>
       <span>Hydra</span>
     </div>
     <button
@@ -51,7 +40,8 @@
       class:busy
       type="button"
       disabled={busy}
-      title="Пересканировать стратегии"
+      title={busy ? "Идёт проверка стратегий" : "Запустить автоподбор"}
+      aria-label={busy ? "Идёт проверка стратегий" : "Запустить автоподбор"}
       on:click={() => dispatch("rescan")}
     >
       <RefreshCw size={13} strokeWidth={2} />
@@ -61,38 +51,45 @@
   {#if strategy}
     <div class="status">
       <div class="status-row">
-        <span class="name">{strategy.name}</span>
+        <span class="name">{busy ? "Идёт автоподбор стратегии…" : `Активна стратегия: ${strategy.name}`}</span>
         {#if degraded}
           <span class="degraded-badge">
             <AlertTriangle size={11} strokeWidth={2} /> деградация
           </span>
         {/if}
       </div>
-      <div class="meta-row">
-        <span class="score">Оценка: <strong>{fmtScore(strategy.score)}</strong></span>
-        <span class="tested">{fmtLastTested(strategy.lastTestedAt)}</span>
+    </div>
+    {#if error}
+      <div class="scan-error">
+        <AlertTriangle size={12} strokeWidth={2} />
+        <span>{error}</span>
       </div>
+    {/if}
+  {:else if busy}
+    <div class="empty">Идёт автоподбор стратегии…</div>
+  {:else if error}
+    <div class="scan-error empty-error">
+      <AlertTriangle size={12} strokeWidth={2} />
+      <span>{error} Нажмите ↻, чтобы повторить.</span>
     </div>
   {:else}
-    <div class="empty">Стратегия ещё не выбрана — идёт автоподбор…</div>
+    <div class="empty">Стратегия ещё не выбрана — идёт автоподбор...</div>
   {/if}
 </div>
 
 <style>
   .card {
     position: relative;
-    background: var(--card);
-    backdrop-filter: blur(10px);
-    border: 0.5px solid var(--border);
-    border-radius: 12px;
-    padding: 14px;
-    margin-bottom: 10px;
+    background: var(--fn-card);
+    border: 1px solid var(--fn-card-border);
+    border-radius: 16px;
+    padding: 14px 16px;
   }
   .card-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 10px;
+    margin-bottom: 8px;
   }
   .card-head-left {
     display: flex;
@@ -100,13 +97,13 @@
     gap: 8px;
   }
   .card-head-left span:last-child {
-    color: var(--text);
+    color: var(--fn-text);
     font-size: 13px;
     font-weight: 600;
   }
   .icon {
     font-size: 15px;
-    color: var(--text-icon);
+    color: var(--fn-accent-1);
     display: inline-flex;
   }
   .rescan-btn {
@@ -115,14 +112,14 @@
     display: grid;
     place-items: center;
     border-radius: 8px;
-    background: rgba(127, 119, 221, 0.14);
-    border: 0.5px solid var(--border-input);
-    color: var(--text-icon);
+    background: var(--fn-card);
+    border: none;
+    color: var(--fn-icon);
     cursor: pointer;
     transition: background 0.15s ease, transform 0.5s ease;
   }
   .rescan-btn:hover:not(:disabled) {
-    background: rgba(127, 119, 221, 0.28);
+    background: var(--fn-dropdown-hover-bg);
   }
   .rescan-btn:disabled {
     opacity: 0.55;
@@ -143,7 +140,7 @@
     gap: 8px;
   }
   .name {
-    color: var(--text);
+    color: var(--fn-text);
     font-size: 12.5px;
     font-weight: 600;
     overflow: hidden;
@@ -162,20 +159,27 @@
     padding: 2px 7px;
     border-radius: 20px;
   }
-  .meta-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-top: 6px;
-    color: var(--text-muted);
-    font-size: 11px;
-  }
-  .meta-row .score strong {
-    color: var(--text-2);
-  }
   .empty {
-    color: var(--text-muted);
+    color: var(--fn-text-muted);
     font-size: 11.5px;
     font-style: italic;
+    line-height: 1.5;
+  }
+  .scan-error {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin-top: 8px;
+    color: var(--danger);
+    font-size: 10.5px;
+    line-height: 1.35;
+  }
+  .scan-error :global(svg) {
+    flex-shrink: 0;
+    margin-top: 1px;
+  }
+  .empty-error {
+    margin-top: 0;
+    font-style: normal;
   }
 </style>

@@ -1,14 +1,12 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
-  import { RefreshCw, Send } from "lucide-svelte";
+  import { RefreshCw, Send, Repeat2 } from "lucide-svelte";
   import Toggle from "./Toggle.svelte";
-  import LogPanel from "./LogPanel.svelte";
   import type { TgwsConfig } from "../types";
 
   export let config: TgwsConfig;
   export let running = false;
   export let busy = false;
-  export let logs: string[] = [];
 
   const dispatch = createEventDispatcher<{
     toggle: boolean;
@@ -38,7 +36,7 @@
 <div class="card">
   <div class="card-head">
     <div class="card-head-left">
-      <span class="icon">⇄</span>
+      <span class="icon"><Repeat2 size={15} strokeWidth={2} /></span>
       <span>TGWS Proxy</span>
     </div>
     <Toggle on={running} disabled={busy} on:change={(e) => dispatch("toggle", e.detail)} />
@@ -76,7 +74,7 @@
   </p>
 
   <div class="tg-actions">
-    <button class="tg-btn" disabled={!hostValid || !portValid || busy} on:click={() => dispatch("openTelegram")}>
+    <button class="tg-btn" class:active={running} disabled={!hostValid || !portValid || busy} on:click={() => dispatch("openTelegram")}>
       <Send size={15} />
       Открыть в Telegram с прокси
     </button>
@@ -90,25 +88,28 @@
       <RefreshCw size={15} class={busy ? "spinning" : ""} />
     </button>
   </div>
-
-  <LogPanel lines={logs} title="Лог процесса" />
 </div>
 
 <style>
   .card {
     position: relative;
-    background: var(--card);
-    backdrop-filter: blur(10px);
-    border: 0.5px solid var(--border);
-    border-radius: 12px;
-    padding: 14px;
-    margin-bottom: 10px;
+    background: var(--fn-card);
+    border: 1px solid var(--fn-card-border);
+    border-radius: 16px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    transition: border-color 0.2s ease, transform 0.2s ease;
+  }
+  .card:hover {
+    border-color: rgba(74, 222, 128, 0.32);
+    transform: translateY(-1px);
   }
   .card-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    margin-bottom: 10px;
   }
   .card-head-left {
     display: flex;
@@ -116,58 +117,79 @@
     gap: 8px;
   }
   .card-head-left span:last-child {
-    color: var(--text);
-    font-size: 13px;
+    color: var(--fn-text);
+    font-family: "Unbounded", "Segoe UI", sans-serif;
+    font-size: 13.5px;
     font-weight: 600;
   }
   .icon {
-    font-size: 15px;
-    color: var(--text-icon);
+    display: inline-flex;
+    color: var(--fn-accent-1);
   }
   .small {
-    color: var(--text-muted);
+    color: var(--fn-text-muted);
     font-size: 11px;
     display: block;
-    margin-bottom: 4px;
+    margin-bottom: -6px;
   }
   input {
     width: 100%;
-    background: rgba(255, 255, 255, 0.06);
-    border: 0.5px solid var(--border-input);
-    color: var(--text);
-    font-size: 12px;
-    border-radius: 8px;
-    padding: 7px 8px;
-    margin-bottom: 8px;
+    background: var(--fn-input);
+    border: 1px solid var(--fn-input-border);
+    color: var(--fn-text);
+    font-size: 12.5px;
+    border-radius: 10px;
+    padding: 9px 12px;
     outline: none;
   }
   input.invalid {
     border-color: rgba(224, 109, 122, 0.6);
   }
   .status {
-    color: var(--text-muted);
-    font-size: 11px;
-    margin: 0 0 10px;
+    position: relative;
+    color: var(--fn-text-muted);
+    font-size: 11.5px;
+    margin: 0;
+    padding-left: 12px;
+  }
+  .status::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 5px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #7d7a8c;
   }
   .status.on {
-    color: var(--green-soft);
+    color: var(--fn-text-muted);
+  }
+  .status.on::before {
+    background: #4ade80;
   }
   .tg-btn {
     flex: 1;
-    background: rgba(93, 202, 165, 0.15);
-    border: 0.5px solid rgba(93, 202, 165, 0.35);
-    color: var(--green-soft);
-    font-size: 12px;
-    border-radius: 8px;
-    padding: 9px;
+    background: var(--fn-card);
+    border: none;
+    color: var(--fn-text-faint);
+    font-size: 12.5px;
+    font-weight: 600;
+    border-radius: 11px;
+    padding: 11px;
     display: flex;
     align-items: center;
     justify-content: center;
     gap: 6px;
     cursor: pointer;
   }
+  .tg-btn.active {
+    background: linear-gradient(135deg, #15803d, #4ade80);
+    color: #052e12;
+    box-shadow: 0 8px 20px -6px rgba(74, 222, 128, 0.55);
+  }
   .tg-btn:hover:not(:disabled) {
-    background: rgba(93, 202, 165, 0.22);
+    filter: brightness(1.08);
   }
   .tg-btn:disabled {
     opacity: 0.5;
@@ -176,24 +198,24 @@
   .tg-actions {
     display: flex;
     align-items: stretch;
-    gap: 6px;
+    gap: 8px;
   }
   .refresh-btn {
-    width: 38px;
-    min-width: 38px;
-    height: 36px;
+    width: 44px;
+    min-width: 44px;
+    height: 44px;
     display: grid;
     place-items: center;
     padding: 0;
-    border: 0.5px solid var(--border-input);
-    border-radius: 8px;
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-muted);
+    border: 1px solid var(--fn-card-border);
+    border-radius: 11px;
+    background: var(--fn-card);
+    color: var(--fn-text2);
     cursor: pointer;
   }
   .refresh-btn:hover:not(:disabled) {
-    color: var(--text);
-    background: rgba(255, 255, 255, 0.1);
+    color: var(--fn-text);
+    background: var(--fn-dropdown-hover-bg);
   }
   .refresh-btn:disabled {
     opacity: 0.5;
