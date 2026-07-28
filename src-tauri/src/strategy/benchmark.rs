@@ -185,8 +185,6 @@ const HYDRA_PRODUCTION_HOSTLIST: &str = "hydra-target.txt";
 const SETTLE_TIME: Duration = Duration::from_millis(800);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const ATTEMPTS_PER_TARGET: usize = 1;
-const MAX_SCAN_CANDIDATES: usize = 8;
-const EARLY_EXIT_SCORE: f64 = 0.90;
 // With two default targets, a partial success tops out below 0.75. Requiring
 // this threshold prevents Hydra from activating a strategy that only fixes
 // Discord or only fixes YouTube.
@@ -206,18 +204,30 @@ const MIN_VIABLE_SCORE: f64 = 0.75;
 /// (via `target_hosts`), not the strategy's full production hostlist —
 /// smaller blast radius and a faster settle, not concurrency.
 pub struct TestHandle {
-    winws: WinwsHandle,
+    winws: Option<WinwsHandle>,
     hostlist_path: PathBuf,
 }
 
 impl TestHandle {
     fn is_running(&mut self) -> bool {
-        self.winws.is_running()
+        self.winws.as_mut().is_some_and(WinwsHandle::is_running)
     }
 
-    fn teardown(self) {
-        self.winws.teardown();
+    fn stop_and_cleanup(&mut self) {
+        if let Some(winws) = self.winws.take() {
+            winws.teardown();
+        }
         let _ = std::fs::remove_file(&self.hostlist_path);
+    }
+
+    fn teardown(mut self) {
+        self.stop_and_cleanup();
+    }
+}
+
+impl Drop for TestHandle {
+    fn drop(&mut self) {
+        self.stop_and_cleanup();
     }
 }
 
@@ -229,7 +239,7 @@ pub async fn apply_strategy_isolated(
     spawn_with_hostlist(app, strategy, target_hosts, HYDRA_BENCH_HOSTLIST)
         .await
         .map(|(winws, hostlist_path)| TestHandle {
-            winws,
+            winws: Some(winws),
             hostlist_path,
         })
 }
@@ -384,18 +394,17 @@ pub async fn run_default_rescan(app: &AppHandle) -> AppResult<Strategy> {
     crate::zapret::ensure_installed(app).await?;
     let state = app.state::<AppState>();
     let _runtime_guard = state.zapret_update.lock().await;
-    let mut pool = with_db(app, |conn| crate::strategy::load_pool(conn, None))?;
+    let pool = with_db(app, |conn| crate::strategy::load_pool(conn, None))?;
     if pool.is_empty() {
         return Err(AppError::Msg("Hydra: пул стратегий пуст".into()));
     }
-    pool.truncate(MAX_SCAN_CANDIDATES);
     run_benchmark(app, &pool, DEFAULT_TARGETS).await
 }
 
 /// Tests `pool` sequentially against `targets`, scores each strategy
 /// (`score = success_rate * 0.75 + (1 - avg_latency_ms/2000).clamp(0,1) * 0.25`,
 /// one attempt per target per strategy), records every result, and activates
-/// the best strategy found — bailing early past a 0.90 score. Progress is
+/// the best strategy only after every candidate has been checked. Progress is
 /// emitted through the benchmark and strategy events consumed by the UI.
 pub async fn run_benchmark(
     app: &AppHandle,
@@ -483,9 +492,6 @@ pub async fn run_benchmark(
 
         if best.as_ref().map_or(true, |(_, b)| score > *b) {
             best = Some((strategy.clone(), score));
-        }
-        if score > EARLY_EXIT_SCORE {
-            break;
         }
     }
 

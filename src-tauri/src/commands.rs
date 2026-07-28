@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 use std::str::FromStr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::Serialize;
 use tauri::{AppHandle, Manager, State};
@@ -331,6 +331,14 @@ fn hydra_db_error() -> AppError {
     AppError::Msg("Hydra: БД недоступна".into())
 }
 
+struct HydraScanFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for HydraScanFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 #[tauri::command]
 pub fn get_active_strategy(state: State<AppState>) -> AppResult<Option<ActiveStrategyInfo>> {
     if !state.hydra_running() {
@@ -360,6 +368,7 @@ pub(crate) async fn run_hydra_rescan(app: &AppHandle) -> AppResult<Strategy> {
             "Hydra: подбор уже выполняется — дождитесь его завершения".into(),
         ));
     }
+    let _scan_flag_guard = HydraScanFlagGuard(&state.hydra_scan_running);
 
     let previous_manual = if state.zapret_running() {
         let strategy_id = state.config.lock().unwrap().zapret.strategy_id.clone();
@@ -368,10 +377,7 @@ pub(crate) async fn run_hydra_rescan(app: &AppHandle) -> AppResult<Strategy> {
         let result = save_config(app, &state);
         match result {
             Ok(()) => Some(strategy_id),
-            Err(error) => {
-                state.hydra_scan_running.store(false, Ordering::Release);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
         }
     } else {
         None
@@ -401,7 +407,6 @@ pub(crate) async fn run_hydra_rescan(app: &AppHandle) -> AppResult<Strategy> {
         (Err(error), None) => Err(error),
     };
 
-    state.hydra_scan_running.store(false, Ordering::Release);
     result
 }
 

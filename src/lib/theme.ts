@@ -2,6 +2,8 @@ export type ThemeKey = "light" | "black" | "green";
 
 export interface Theme {
   label: string;
+  brandIconBg: string;
+  brandIconColor: string;
   pageBg: string;
   windowBg: string;
   windowBorder: string;
@@ -29,6 +31,8 @@ export interface Theme {
 export const THEMES: Record<ThemeKey, Theme> = {
   green: {
     label: "Зелёная",
+    brandIconBg: "linear-gradient(135deg,#22c55e,#4ade80)",
+    brandIconColor: "#ffffff",
     pageBg: "#000",
     windowBg:
       "radial-gradient(circle at 20% 15%, rgba(34,197,94,0.07), transparent 55%), radial-gradient(circle at 85% 85%, rgba(74,222,128,0.05), transparent 55%), linear-gradient(180deg, #040705, #000000)",
@@ -55,6 +59,8 @@ export const THEMES: Record<ThemeKey, Theme> = {
   },
   black: {
     label: "Чёрная",
+    brandIconBg: "linear-gradient(135deg,#f4f4f5,#a1a1aa)",
+    brandIconColor: "#09090b",
     pageBg: "#000",
     windowBg: "linear-gradient(180deg, #1c1c1f, #0e0e10)",
     windowBorder: "rgba(255,255,255,0.1)",
@@ -80,6 +86,8 @@ export const THEMES: Record<ThemeKey, Theme> = {
   },
   light: {
     label: "Светлая",
+    brandIconBg: "linear-gradient(135deg,#13161a,#3c4147)",
+    brandIconColor: "#ffffff",
     pageBg: "#e9ebee",
     windowBg: "linear-gradient(180deg, #ffffff, #f4f6f7)",
     windowBorder: "rgba(16,20,18,0.1)",
@@ -109,6 +117,8 @@ export const THEME_KEYS: ThemeKey[] = ["light", "black", "green"];
 
 export function themeToCssVars(t: Theme): string {
   return [
+    `--fn-brand-icon-bg:${t.brandIconBg}`,
+    `--fn-brand-icon-color:${t.brandIconColor}`,
     `--fn-page-bg:${t.pageBg}`,
     `--fn-window-bg:${t.windowBg}`,
     `--fn-window-border:${t.windowBorder}`,

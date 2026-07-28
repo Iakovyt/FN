@@ -22,7 +22,28 @@
   import type { AppConfig, StrategyInfo, Stats, ActiveStrategyInfo } from "./lib/types";
 
   let screen: "main" | "settings" = "main";
-  let themeKey: ThemeKey = "green";
+  const THEME_STORAGE_KEY = "fn.theme";
+
+  function loadTheme(): ThemeKey {
+    if (typeof window === "undefined") return "green";
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY) as ThemeKey | null;
+      return saved && THEME_KEYS.includes(saved) ? saved : "green";
+    } catch {
+      return "green";
+    }
+  }
+
+  function selectTheme(key: ThemeKey) {
+    themeKey = key;
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, key);
+    } catch {
+      // The selected theme still applies for this session if storage is unavailable.
+    }
+  }
+
+  let themeKey: ThemeKey = loadTheme();
   $: theme = THEMES[themeKey];
   $: cssVars = themeToCssVars(theme);
 
@@ -317,7 +338,7 @@
   <section class="fn-window fn-window-bg {themeKey}" style={cssVars}>
     <header class="fn-titlebar" data-tauri-drag-region>
       <div class="fn-brand" data-tauri-drag-region>
-        <span class="fn-brand-icon"><Shield size={13} strokeWidth={2} /></span>
+        <span class="fn-brand-icon" data-theme-logo={themeKey}><Shield size={13} strokeWidth={2} /></span>
         <span class="fn-brand-name">FN</span>
       </div>
       <div class="fn-titlebar-actions">
@@ -369,7 +390,7 @@
           <span class="section-label">Тема</span>
           <div class="theme-row">
             {#each THEME_KEYS as key}
-              <button class:active={key === themeKey} on:click={() => (themeKey = key)}>{THEMES[key].label}</button>
+              <button class:active={key === themeKey} on:click={() => selectTheme(key)}>{THEMES[key].label}</button>
             {/each}
           </div>
         </section>
@@ -388,7 +409,7 @@
 
         <section class="settings-card about">
           <strong>О приложении</strong>
-          <span>FN 0.5.9 · Tauri + Rust + Svelte</span>
+          <span>FN 0.5.10 · Tauri + Rust + Svelte</span>
           <small>Использует Zapret 1.10.0 и TGWS Proxy от Flowseal, WinDivert, Microsoft Visual C++ Runtime и WebView2.</small>
         </section>
 
@@ -444,10 +465,11 @@
     width: 24px;
     height: 24px;
     border-radius: 7px;
-    background: var(--fn-accent-grad);
-    color: #fff;
+    background: var(--fn-brand-icon-bg);
+    color: var(--fn-brand-icon-color);
     display: grid;
     place-items: center;
+    transition: background 0.2s ease, color 0.2s ease;
   }
   .fn-brand-name {
     font-family: "Unbounded", "Segoe UI", sans-serif;
