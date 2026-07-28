@@ -503,7 +503,18 @@ async fn start_inner(
     allow_during_hydra_scan: bool,
 ) -> AppResult<()> {
     let state = app.state::<AppState>();
+    if !allow_during_hydra_scan
+        && state
+            .hydra_scan_running
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        return Err(AppError::Msg(
+            "Hydra: дождитесь завершения ручного подбора стратегии".into(),
+        ));
+    }
     let _update_guard = state.zapret_update.lock().await;
+    // Re-check after waiting for the shared runtime lock: Hydra may have
+    // started between the first check and lock acquisition.
     if !allow_during_hydra_scan
         && state
             .hydra_scan_running
