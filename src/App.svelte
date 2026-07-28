@@ -338,7 +338,7 @@
   <section class="fn-window fn-window-bg {themeKey}" style={cssVars}>
     <header class="fn-titlebar" data-tauri-drag-region>
       <div class="fn-brand" data-tauri-drag-region>
-        <span class="fn-brand-icon" data-theme-logo={themeKey}><Shield size={13} strokeWidth={2} /></span>
+        <span class="fn-brand-icon"><Shield size={13} strokeWidth={2} /></span>
         <span class="fn-brand-name">FN</span>
       </div>
       <div class="fn-titlebar-actions">
@@ -465,11 +465,10 @@
     width: 24px;
     height: 24px;
     border-radius: 7px;
-    background: var(--fn-brand-icon-bg);
-    color: var(--fn-brand-icon-color);
+    background: var(--fn-accent-grad);
+    color: #fff;
     display: grid;
     place-items: center;
-    transition: background 0.2s ease, color 0.2s ease;
   }
   .fn-brand-name {
     font-family: "Unbounded", "Segoe UI", sans-serif;
