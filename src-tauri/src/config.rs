@@ -169,4 +169,16 @@ mod tests {
         assert!(!migrated.zapret.enabled);
         assert_eq!(migrated.hydra.mode, Mode::Manual);
     }
+
+    #[test]
+    fn preserves_selected_strategy_across_config_reload() {
+        let mut config = AppConfig::default();
+        config.zapret.strategy_id = "bat:general (ALT11).bat".into();
+
+        let json = serde_json::to_string(&config).expect("serialize config");
+        let restored: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+        let restored = normalize_runtime_config(restored);
+
+        assert_eq!(restored.zapret.strategy_id, "bat:general (ALT11).bat");
+    }
 }

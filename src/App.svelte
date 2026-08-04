@@ -134,17 +134,26 @@
     const [savedZapretLogs, savedTgwsLogs] = await Promise.all([api.getLogs("zapret"), api.getLogs("tgws")]);
     zapretLogs = savedZapretLogs.slice(-MAX_LOG);
     tgwsLogs = savedTgwsLogs.slice(-MAX_LOG);
-    api.listStrategies().then(async (available) => {
+    // Wait until the bundled Zapret copy is fully prepared before validating
+    // the persisted strategy. Otherwise a partial startup list can replace a
+    // perfectly valid saved choice with its first item.
+    try {
+      const st = await api.ensureZapretInstalled();
+      if (!st.installed) toasts.info(st.stage);
+    } catch (e) {
+      toasts.error(`Установка zapret: ${errText(e)}`);
+    }
+    try {
+      const available = await api.listStrategies();
       strategies = available;
       if (available.length > 0 && !available.some((strategy) => strategy.id === config.zapret.strategyId)) {
         config.zapret.strategyId = available[0].id;
         config = config;
         await api.setStrategy(available[0].id);
       }
-    }).catch((e) => toasts.error(`Стратегии: ${errText(e)}`));
-    api.ensureZapretInstalled().then((st) => {
-      if (!st.installed) toasts.info(st.stage);
-    }).catch((e) => toasts.error(`Установка zapret: ${errText(e)}`));
+    } catch (e) {
+      toasts.error(`Стратегии: ${errText(e)}`);
+    }
 
     uptimeTimer = setInterval(() => {
       const local = Math.floor((Date.now() - appStart) / 1000);
@@ -202,16 +211,23 @@
   }
 
   async function changeStrategy(id: string) {
+    const previousId = config.zapret.strategyId;
+    let strategySaved = false;
     config.zapret.strategyId = id;
     config = config;
     try {
       await api.setStrategy(id);
+      strategySaved = true;
       if (zapretRunning) {
         zapretBusy = true;
         await api.zapretStart(id);
         toasts.success("Стратегия применена");
       }
     } catch (e) {
+      if (!strategySaved) {
+        config.zapret.strategyId = previousId;
+        config = config;
+      }
       toasts.error(errText(e));
     } finally {
       zapretBusy = false;
