@@ -117,6 +117,9 @@ pub struct AppState {
     /// scans no longer exist, and a second click is rejected instead of
     /// being queued behind a minutes-long benchmark.
     pub hydra_scan_running: AtomicBool,
+    /// Set only by the explicit cancel button. Benchmark waits observe it
+    /// and tear down the current isolated winws process before returning.
+    pub hydra_scan_cancel_requested: AtomicBool,
 }
 
 impl AppState {
@@ -139,6 +142,7 @@ impl AppState {
             hydra_active_strategy_id: Mutex::new(None),
             hydra_active_target_hosts: Mutex::new(Vec::new()),
             hydra_scan_running: AtomicBool::new(false),
+            hydra_scan_cancel_requested: AtomicBool::new(false),
         }
     }
 

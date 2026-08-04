@@ -104,8 +104,9 @@ pub fn run() {
             commands::get_stats,
             commands::get_runtime_status,
             commands::get_logs,
-            commands::get_active_strategy,
+            commands::get_last_working_strategy,
             commands::trigger_rescan,
+            commands::cancel_hydra_scan,
             commands::get_diagnostics,
             commands::run_diagnostic_fix,
         ])

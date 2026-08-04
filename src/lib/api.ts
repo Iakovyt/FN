@@ -7,6 +7,7 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActiveStrategyInfo,
   AppConfig,
+  BenchmarkCancelledPayload,
   BenchmarkExhaustedPayload,
   BenchmarkProgressPayload,
   BenchmarkStartedPayload,
@@ -89,10 +90,12 @@ export const getLogs = (module: string) =>
 
 // ---- Hydra ----------------------------------------------------------------
 
-export const getActiveStrategy = () =>
-  invoke<ActiveStrategyInfo | null>("get_active_strategy");
+export const getLastWorkingStrategy = () =>
+  invoke<ActiveStrategyInfo | null>("get_last_working_strategy");
 
 export const triggerRescan = () => invoke<void>("trigger_rescan");
+
+export const cancelHydraScan = () => invoke<void>("cancel_hydra_scan");
 
 export const getDiagnostics = () =>
   invoke<DiagnosticEntry[]>("get_diagnostics");
@@ -135,3 +138,8 @@ export const onBenchmarkExhausted = (
   cb: (p: BenchmarkExhaustedPayload) => void,
 ): Promise<UnlistenFn> =>
   listen<BenchmarkExhaustedPayload>("benchmark_exhausted", (e) => cb(e.payload));
+
+export const onBenchmarkCancelled = (
+  cb: (p: BenchmarkCancelledPayload) => void,
+): Promise<UnlistenFn> =>
+  listen<BenchmarkCancelledPayload>("benchmark_cancelled", (e) => cb(e.payload));

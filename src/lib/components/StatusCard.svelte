@@ -1,13 +1,14 @@
 <script lang="ts">
   import { createEventDispatcher } from "svelte";
-  import { Wifi, RefreshCw, AlertTriangle } from "lucide-svelte";
+  import { Wifi, RefreshCw, AlertTriangle, X } from "lucide-svelte";
   import type { ActiveStrategyInfo } from "../types";
 
   export let strategy: ActiveStrategyInfo | null = null;
   export let busy = false;
+  export let cancelling = false;
   export let error: string | null = null;
 
-  const dispatch = createEventDispatcher<{ rescan: void }>();
+  const dispatch = createEventDispatcher<{ rescan: void; cancel: void }>();
 
 </script>
 
@@ -19,38 +20,40 @@
     </div>
     <button
       class="rescan-btn"
-      class:busy
+      class:cancel={busy}
       type="button"
-      disabled={busy}
-      title={busy ? "Идёт проверка стратегий" : "Запустить автоподбор"}
-      aria-label={busy ? "Идёт проверка стратегий" : "Запустить автоподбор"}
-      on:click={() => dispatch("rescan")}
+      disabled={cancelling}
+      title={busy ? "Отменить подбор Hydra" : "Запустить автоподбор"}
+      aria-label={busy ? "Отменить подбор Hydra" : "Запустить автоподбор"}
+      on:click={() => dispatch(busy ? "cancel" : "rescan")}
     >
-      <RefreshCw size={13} strokeWidth={2} />
+      {#if busy}
+        <X size={14} strokeWidth={2.2} />
+      {:else}
+        <RefreshCw size={13} strokeWidth={2} />
+      {/if}
     </button>
   </div>
+
+  {#if busy}
+    <div class="scan-state">{cancelling ? "Отмена подбора…" : "Идёт автоподбор стратегии…"}</div>
+  {/if}
 
   {#if strategy}
     <div class="status">
       <div class="status-row">
-        <span class="name">{busy ? "Идёт автоподбор стратегии…" : `Активна стратегия: ${strategy.name}`}</span>
+        <span class="name">Последняя рабочая: {strategy.name}</span>
       </div>
     </div>
-    {#if error}
-      <div class="scan-error">
-        <AlertTriangle size={12} strokeWidth={2} />
-        <span>{error}</span>
-      </div>
-    {/if}
-  {:else if busy}
-    <div class="empty">Идёт автоподбор стратегии…</div>
-  {:else if error}
+  {:else if !busy && !error}
+    <div class="empty">Рабочая стратегия ещё не найдена — нажмите ↻.</div>
+  {/if}
+
+  {#if error}
     <div class="scan-error empty-error">
       <AlertTriangle size={12} strokeWidth={2} />
-      <span>{error} Нажмите ↻, чтобы повторить.</span>
+      <span>{error}{strategy ? "" : " Нажмите ↻, чтобы повторить."}</span>
     </div>
-  {:else}
-    <div class="empty">Стратегия не выбрана — нажмите ↻ для подбора.</div>
   {/if}
 </div>
 
@@ -102,13 +105,12 @@
     opacity: 0.55;
     cursor: wait;
   }
-  .rescan-btn.busy :global(svg) {
-    animation: spin 1s linear infinite;
+  .rescan-btn.cancel {
+    color: var(--danger);
+    background: rgba(224, 109, 122, 0.08);
   }
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
+  .rescan-btn.cancel:hover:not(:disabled) {
+    background: rgba(224, 109, 122, 0.16);
   }
   .status-row {
     display: flex;
@@ -123,6 +125,12 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .scan-state {
+    margin-bottom: 5px;
+    color: var(--fn-text-muted);
+    font-size: 11.5px;
+    font-style: italic;
   }
   .empty {
     color: var(--fn-text-muted);

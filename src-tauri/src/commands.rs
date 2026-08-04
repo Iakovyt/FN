@@ -331,19 +331,20 @@ fn hydra_db_error() -> AppError {
     AppError::Msg("Hydra: БД недоступна".into())
 }
 
-struct HydraScanFlagGuard<'a>(&'a AtomicBool);
+struct HydraScanFlagGuard<'a> {
+    running: &'a AtomicBool,
+    cancel_requested: &'a AtomicBool,
+}
 
 impl Drop for HydraScanFlagGuard<'_> {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.running.store(false, Ordering::Release);
+        self.cancel_requested.store(false, Ordering::Release);
     }
 }
 
 #[tauri::command]
-pub fn get_active_strategy(state: State<AppState>) -> AppResult<Option<ActiveStrategyInfo>> {
-    if !state.hydra_running() {
-        return Ok(None);
-    }
+pub fn get_last_working_strategy(state: State<AppState>) -> AppResult<Option<ActiveStrategyInfo>> {
     let db = state.db.as_ref().ok_or_else(hydra_db_error)?;
     let conn = db.conn.lock().unwrap();
     strategy::get_active_strategy_info(&conn)
@@ -353,7 +354,23 @@ pub fn get_active_strategy(state: State<AppState>) -> AppResult<Option<ActiveStr
 pub async fn trigger_rescan(app: AppHandle) -> AppResult<()> {
     // This explicit command is Hydra's only scan trigger. Errors (nothing
     // found, DB unavailable, ...) surface directly to the caller.
-    run_hydra_rescan(&app).await?;
+    match run_hydra_rescan(&app).await {
+        Err(AppError::Msg(message))
+            if message == strategy::benchmark::HYDRA_SCAN_CANCELLED_MESSAGE =>
+        {
+            Ok(())
+        }
+        result => result.map(|_| ()),
+    }
+}
+
+#[tauri::command]
+pub fn cancel_hydra_scan(state: State<AppState>) -> AppResult<()> {
+    if state.hydra_scan_running.load(Ordering::Acquire) {
+        state
+            .hydra_scan_cancel_requested
+            .store(true, Ordering::Release);
+    }
     Ok(())
 }
 
@@ -368,7 +385,13 @@ pub(crate) async fn run_hydra_rescan(app: &AppHandle) -> AppResult<Strategy> {
             "Hydra: подбор уже выполняется — дождитесь его завершения".into(),
         ));
     }
-    let _scan_flag_guard = HydraScanFlagGuard(&state.hydra_scan_running);
+    state
+        .hydra_scan_cancel_requested
+        .store(false, Ordering::Release);
+    let _scan_flag_guard = HydraScanFlagGuard {
+        running: &state.hydra_scan_running,
+        cancel_requested: &state.hydra_scan_cancel_requested,
+    };
 
     let previous_manual = if state.zapret_running() {
         let strategy_id = state.config.lock().unwrap().zapret.strategy_id.clone();

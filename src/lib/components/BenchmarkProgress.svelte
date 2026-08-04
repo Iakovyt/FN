@@ -35,6 +35,7 @@
         current = p.current;
       }),
       await api.onBenchmarkExhausted(scheduleHide),
+      await api.onBenchmarkCancelled(scheduleHide),
       await api.onStrategySwitched(scheduleHide),
     );
   });

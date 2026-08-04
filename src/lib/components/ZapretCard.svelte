@@ -11,6 +11,7 @@
   export let running = false;
   export let busy = false;
   export let logs: string[] = [];
+  export let lastWorkingStrategyName: string | null = null;
 
   const dispatch = createEventDispatcher<{
     toggle: boolean;
@@ -27,6 +28,11 @@
 
   function onStrategyChange(e: Event) {
     dispatch("strategy", (e.currentTarget as HTMLSelectElement).value);
+  }
+
+  function isLastWorkingStrategy(name: string): boolean {
+    return lastWorkingStrategyName !== null
+      && name.toLocaleLowerCase() === lastWorkingStrategyName.toLocaleLowerCase();
   }
 
   function submitEntry() {
@@ -60,7 +66,7 @@
     on:change={onStrategyChange}
   >
     {#each strategies as s}
-      <option value={s.id}>{s.name}</option>
+      <option value={s.id}>{s.name}{isLastWorkingStrategy(s.name) ? " — последняя рабочая" : ""}</option>
     {/each}
   </select>
 

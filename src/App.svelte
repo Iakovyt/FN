@@ -63,8 +63,9 @@
   let zapretLogs: string[] = [];
   let tgwsLogs: string[] = [];
   let stats: Stats = { activeModules: 0, trafficBytesPerSec: 0, uptimeSecs: 0 };
-  let activeStrategy: ActiveStrategyInfo | null = null;
+  let lastWorkingStrategy: ActiveStrategyInfo | null = null;
   let rescanBusy = false;
+  let hydraCancelBusy = false;
   let hydraError: string | null = null;
 
   const MAX_LOG = 20;
@@ -106,10 +107,11 @@
       await api.onToast((t) => toasts.fromPayload(t)),
       await api.onStrategySwitched((p) => {
         rescanBusy = false;
+        hydraCancelBusy = false;
         hydraError = null;
         zapretRunning = true;
         toasts.success(`Hydra: активирована «${p.name}»`);
-        refreshActiveStrategy();
+        refreshLastWorkingStrategy();
       }),
       await api.onBenchmarkStarted(() => {
         rescanBusy = true;
@@ -121,7 +123,12 @@
       }),
       await api.onBenchmarkExhausted((p) => {
         rescanBusy = false;
+        hydraCancelBusy = false;
         hydraError = p.message;
+      }),
+      await api.onBenchmarkCancelled((p) => {
+        hydraError = null;
+        toasts.info(p.message);
       }),
     );
 
@@ -130,7 +137,7 @@
       tgwsRunning = status.tgwsRunning;
       rescanBusy = status.hydraScanRunning;
     }).catch((e) => toasts.error(`Статус модулей: ${errText(e)}`));
-    api.getActiveStrategy().then((s) => (activeStrategy = s)).catch((e) => toasts.error(`Hydra: ${errText(e)}`));
+    api.getLastWorkingStrategy().then((s) => (lastWorkingStrategy = s)).catch((e) => toasts.error(`Hydra: ${errText(e)}`));
     const [savedZapretLogs, savedTgwsLogs] = await Promise.all([api.getLogs("zapret"), api.getLogs("tgws")]);
     zapretLogs = savedZapretLogs.slice(-MAX_LOG);
     tgwsLogs = savedTgwsLogs.slice(-MAX_LOG);
@@ -166,9 +173,9 @@
     clearInterval(uptimeTimer);
   });
 
-  async function refreshActiveStrategy() {
+  async function refreshLastWorkingStrategy() {
     try {
-      activeStrategy = await api.getActiveStrategy();
+      lastWorkingStrategy = await api.getLastWorkingStrategy();
     } catch (e) {
       toasts.error(`Hydra: ${errText(e)}`);
     }
@@ -180,12 +187,24 @@
     hydraError = null;
     try {
       await api.triggerRescan();
-      await refreshActiveStrategy();
+      await refreshLastWorkingStrategy();
     } catch (e) {
       hydraError = errText(e);
       toasts.error(`Автоподбор: ${hydraError}`);
     } finally {
       rescanBusy = false;
+      hydraCancelBusy = false;
+    }
+  }
+
+  async function cancelHydra() {
+    if (!rescanBusy || hydraCancelBusy) return;
+    hydraCancelBusy = true;
+    try {
+      await api.cancelHydraScan();
+    } catch (e) {
+      hydraCancelBusy = false;
+      toasts.error(`Отмена Hydra: ${errText(e)}`);
     }
   }
 
@@ -377,6 +396,7 @@
         <ZapretCard
           config={config.zapret}
           {strategies}
+          lastWorkingStrategyName={lastWorkingStrategy?.name ?? null}
           running={zapretRunning}
           busy={zapretBusy || rescanBusy}
           logs={zapretLogs}
@@ -411,7 +431,14 @@
           </div>
         </section>
 
-        <StatusCard strategy={activeStrategy} busy={rescanBusy} error={hydraError} on:rescan={rescan} />
+        <StatusCard
+          strategy={lastWorkingStrategy}
+          busy={rescanBusy}
+          cancelling={hydraCancelBusy}
+          error={hydraError}
+          on:rescan={rescan}
+          on:cancel={cancelHydra}
+        />
         <BenchmarkProgress />
 
         <AutostartRow enabled={autostartEnabled} busy={autostartBusy} on:change={(e) => toggleAutostart(e.detail)} />

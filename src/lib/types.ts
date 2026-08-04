@@ -125,3 +125,7 @@ export interface BenchmarkProgressPayload {
 export interface BenchmarkExhaustedPayload {
   message: string;
 }
+
+export interface BenchmarkCancelledPayload {
+  message: string;
+}

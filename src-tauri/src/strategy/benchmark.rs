@@ -189,6 +189,23 @@ const ATTEMPTS_PER_TARGET: usize = 1;
 // this threshold prevents Hydra from activating a strategy that only fixes
 // Discord or only fixes YouTube.
 const MIN_VIABLE_SCORE: f64 = 0.75;
+pub const HYDRA_SCAN_CANCELLED_MESSAGE: &str = "Hydra: подбор отменён пользователем";
+
+fn scan_cancel_requested(app: &AppHandle) -> bool {
+    app.state::<AppState>()
+        .hydra_scan_cancel_requested
+        .load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn scan_cancelled_error() -> AppError {
+    AppError::Msg(HYDRA_SCAN_CANCELLED_MESSAGE.into())
+}
+
+async fn wait_for_scan_cancel(app: &AppHandle) {
+    while !scan_cancel_requested(app) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
 
 /// A winws instance running a candidate strategy purely for benchmarking.
 ///
@@ -329,12 +346,18 @@ async fn bench_one(
     probes: &[&BenchTarget],
     target_hosts: &[String],
 ) -> AppResult<f64> {
+    if scan_cancel_requested(app) {
+        return Err(scan_cancelled_error());
+    }
     let mut handle = apply_strategy_isolated(app, strategy, target_hosts)
         .await
         .map_err(|error| {
             AppError::Msg(format!("не удалось запустить «{}»: {error}", strategy.name))
         })?;
-    tokio::time::sleep(SETTLE_TIME).await;
+    tokio::select! {
+        _ = tokio::time::sleep(SETTLE_TIME) => {}
+        _ = wait_for_scan_cancel(app) => return Err(scan_cancelled_error()),
+    }
 
     if !handle.is_running() {
         handle.teardown();
@@ -359,8 +382,18 @@ async fn bench_one(
         for _ in 0..ATTEMPTS_PER_TARGET {
             attempts += 1;
             let result = match probe.kind {
-                ProbeKind::Tls => probe_tls(probe.host, probe.port, PROBE_TIMEOUT).await,
-                ProbeKind::UdpStun => probe_udp_relay(probe.host, probe.port, PROBE_TIMEOUT).await,
+                ProbeKind::Tls => {
+                    tokio::select! {
+                        result = probe_tls(probe.host, probe.port, PROBE_TIMEOUT) => result,
+                        _ = wait_for_scan_cancel(app) => return Err(scan_cancelled_error()),
+                    }
+                }
+                ProbeKind::UdpStun => {
+                    tokio::select! {
+                        result = probe_udp_relay(probe.host, probe.port, PROBE_TIMEOUT) => result,
+                        _ = wait_for_scan_cancel(app) => return Err(scan_cancelled_error()),
+                    }
+                }
             };
             if let Ok(latency) = result {
                 successes += 1;
@@ -394,6 +427,10 @@ pub async fn run_default_rescan(app: &AppHandle) -> AppResult<Strategy> {
     crate::zapret::ensure_installed(app).await?;
     let state = app.state::<AppState>();
     let _runtime_guard = state.zapret_update.lock().await;
+    if scan_cancel_requested(app) {
+        emit_benchmark_cancelled(app);
+        return Err(scan_cancelled_error());
+    }
     let pool = with_db(app, |conn| crate::strategy::load_pool(conn, None))?;
     if pool.is_empty() {
         return Err(AppError::Msg("Hydra: пул стратегий пуст".into()));
@@ -457,12 +494,22 @@ pub async fn run_benchmark(
     let mut failures = Vec::new();
 
     for (index, strategy) in pool.iter().enumerate() {
+        if scan_cancel_requested(app) {
+            restore_previous_hydra(app, previous_hydra.as_ref()).await;
+            emit_benchmark_cancelled(app);
+            return Err(scan_cancelled_error());
+        }
         let _ = app.emit(
             "benchmark_progress",
             json!({ "tested": index, "total": pool.len(), "current": strategy.name }),
         );
 
         let result = bench_one(app, strategy, &probes, &target_hosts).await;
+        if scan_cancel_requested(app) {
+            restore_previous_hydra(app, previous_hydra.as_ref()).await;
+            emit_benchmark_cancelled(app);
+            return Err(scan_cancelled_error());
+        }
         let (score, history_detail) = match result {
             Ok(score) => (score, format!("score={score:.3}")),
             Err(error) => {
@@ -495,6 +542,12 @@ pub async fn run_benchmark(
         }
     }
 
+    if scan_cancel_requested(app) {
+        restore_previous_hydra(app, previous_hydra.as_ref()).await;
+        emit_benchmark_cancelled(app);
+        return Err(scan_cancelled_error());
+    }
+
     match best {
         Some((strategy, score)) if score >= MIN_VIABLE_SCORE => {
             if let Err(error) = activate_in_production(app, &strategy, &target_hosts).await {
@@ -502,6 +555,11 @@ pub async fn run_benchmark(
                     let _ = activate_in_production(app, previous, previous_targets).await;
                 }
                 return Err(error);
+            }
+            if scan_cancel_requested(app) {
+                restore_previous_hydra(app, previous_hydra.as_ref()).await;
+                emit_benchmark_cancelled(app);
+                return Err(scan_cancelled_error());
             }
             let _ = with_db(app, |conn| {
                 crate::strategy::activate_strategy(conn, &strategy.id)?;
@@ -534,6 +592,33 @@ pub async fn run_benchmark(
             Err(AppError::Msg(message))
         }
     }
+}
+
+async fn restore_previous_hydra(
+    app: &AppHandle,
+    previous_hydra: Option<&(Strategy, Vec<String>)>,
+) {
+    if let Some((previous, previous_targets)) = previous_hydra {
+        let _ = activate_in_production(app, previous, previous_targets).await;
+    } else {
+        let state = app.state::<AppState>();
+        state
+            .hydra_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        state.hydra.lock().unwrap().stop();
+        *state.hydra_active_strategy_id.lock().unwrap() = None;
+        state.hydra_active_target_hosts.lock().unwrap().clear();
+        crate::tray::update_tooltip(app, None);
+        crate::proc::emit_status(app, "zapret", false);
+    }
+}
+
+fn emit_benchmark_cancelled(app: &AppHandle) {
+    crate::proc::log(app, "zapret", HYDRA_SCAN_CANCELLED_MESSAGE);
+    let _ = app.emit(
+        "benchmark_cancelled",
+        json!({ "message": "Подбор Hydra отменён" }),
+    );
 }
 
 /// Spawns the winner as Hydra's own long-lived process (`AppState.hydra`,
