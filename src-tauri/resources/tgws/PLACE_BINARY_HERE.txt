@@ -1,7 +1,7 @@
 The compiled TgWsProxy_headless.exe is generated here before a production
 build and is intentionally excluded from Git.
 
-TGWS 1.8.1 source code is stored in source/proxy. Run:
+TGWS 1.12.0 source code is stored in source/proxy. Run:
 
   npm run build:tgws
 

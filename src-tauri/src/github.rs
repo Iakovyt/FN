@@ -2,14 +2,15 @@ use std::io::Cursor;
 use std::path::Path;
 
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::error::{AppError, AppResult};
 
 pub const ZAPRET_REPO: &str = "Flowseal/zapret-discord-youtube";
 
-pub const ZAPRET_MIRROR_TAG: &str = "1.10.0";
-
-const ZAPRET_MIRROR_URL: &str = "https://sourceforge.net/projects/flowseal.mirror/files/1.10.0/zapret-discord-youtube-1.10.0.zip/download";
+const ZAPRET_BUNDLE_TAG: &str = "2.0.0";
+const ZAPRET_BUNDLE_URL: &str = "https://github.com/Flowseal/zapret-discord-youtube/releases/download/2.0.0/zapret-discord-youtube-2.0.0.zip";
+const ZAPRET_BUNDLE_SHA: &str = "d684dd566ff286a4c4fc5615e06455058859f01e98142e2853468a9509ac3d70";
 
 const UA: &str = concat!("FN/", env!("CARGO_PKG_VERSION"));
 
@@ -17,12 +18,15 @@ const UA: &str = concat!("FN/", env!("CARGO_PKG_VERSION"));
 struct Release {
     tag_name: String,
     assets: Vec<Asset>,
+    #[serde(default)]
+    prerelease: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct Asset {
     name: String,
     browser_download_url: String,
+    digest: Option<String>,
 }
 
 fn client() -> AppResult<reqwest::Client> {
@@ -50,16 +54,45 @@ pub async fn latest_zip(repo: &str) -> AppResult<(String, String)> {
 }
 
 pub async fn download_latest_zapret() -> AppResult<(String, Vec<u8>)> {
-    if let Ok((tag, url)) = latest_zip(ZAPRET_REPO).await {
-        if let Ok(bytes) = download_bytes(&url).await {
-            return Ok((tag, bytes));
+    if let Ok(release) = fetch_latest(ZAPRET_REPO).await {
+        let tag = release.tag_name;
+        let version: Vec<_> = tag.split('.').collect();
+        if !release.prerelease
+            && version.len() == 3
+            && version[0] == "2"
+            && version
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let name = format!("zapret-discord-youtube-{tag}.zip");
+            let url = format!("https://github.com/{ZAPRET_REPO}/releases/download/{tag}/{name}");
+            if let Some(a) = release
+                .assets
+                .into_iter()
+                .find(|a| a.name == name && a.browser_download_url == url)
+            {
+                if let Some(digest) = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")) {
+                    if let Ok(bytes) = download_checked(&url, digest).await {
+                        return Ok((tag, bytes));
+                    }
+                }
+            }
         }
     }
-
     Ok((
-        ZAPRET_MIRROR_TAG.into(),
-        download_bytes(ZAPRET_MIRROR_URL).await?,
+        ZAPRET_BUNDLE_TAG.into(),
+        download_checked(ZAPRET_BUNDLE_URL, ZAPRET_BUNDLE_SHA).await?,
     ))
+}
+
+async fn download_checked(url: &str, digest: &str) -> AppResult<Vec<u8>> {
+    let bytes = download_bytes(url).await?;
+    if !format!("{:x}", Sha256::digest(&bytes)).eq_ignore_ascii_case(digest) {
+        return Err(AppError::Msg(
+            "Контрольная сумма архива Zapret не совпала".into(),
+        ));
+    }
+    Ok(bytes)
 }
 
 async fn fetch_latest(repo: &str) -> AppResult<Release> {
@@ -84,7 +117,10 @@ async fn fetch_latest(repo: &str) -> AppResult<Release> {
         .await?;
     if list_resp.status().is_success() {
         let releases = list_resp.json::<Vec<Release>>().await?;
-        if let Some(release) = releases.into_iter().find(|r| !r.assets.is_empty()) {
+        if let Some(release) = releases
+            .into_iter()
+            .find(|r| !r.prerelease && !r.assets.is_empty())
+        {
             return Ok(release);
         }
     }

@@ -14,7 +14,7 @@ use tokio::net::UdpSocket;
 use crate::bypass::winws::WinwsHandle;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
-use crate::strategy::schema::{Strategy, TargetProtocol};
+use crate::strategy::schema::{BypassParams, Strategy, StrategySource, TargetProtocol};
 use crate::strategy::winws_mapper;
 
 /// What Hydra's bootstrap/network-change rescan targets by default. Limited
@@ -272,9 +272,14 @@ async fn spawn_with_hostlist(
     let hostlist_path = paths.lists.join(hostlist_file_name);
     std::fs::write(&hostlist_path, target_hosts.join("\n"))?;
 
-    let args = winws_mapper::build_winws_args(&strategy.params, target_hosts, &hostlist_path);
-    let mut args = args;
-    materialize_inline_payloads(&mut args, &paths.bin)?;
+    let mut args = if paths.uses_v2() {
+        crate::strategies::build_batch_args(&strategy.id, &paths)?
+    } else {
+        winws_mapper::build_winws_args(&strategy.params, target_hosts, &hostlist_path)
+    };
+    if !paths.uses_v2() {
+        materialize_inline_payloads(&mut args, &paths.bin)?;
+    }
     // Hydra is part of the Zapret module in the UI. Route child output to the
     // Zapret log ring instead of an unknown module that the frontend would
     // otherwise misclassify as TGWS output.
@@ -420,6 +425,35 @@ fn with_db<T>(app: &AppHandle, f: impl FnOnce(&Connection) -> AppResult<T>) -> A
     f(&conn)
 }
 
+fn current_bat_pool(app: &AppHandle, root: &std::path::Path) -> AppResult<Vec<Strategy>> {
+    let mut pool: Vec<_> = crate::strategies::list_for_root(root)?
+        .into_iter()
+        .filter(|s| crate::strategies::is_batch(&s.id))
+        .map(|s| Strategy {
+            id: s.id,
+            name: s.name,
+            target: TargetProtocol::YouTube,
+            params: BypassParams::default(),
+            source: StrategySource::Builtin,
+            created_at: 0,
+        })
+        .collect();
+    if let Ok(previous) = with_db(app, |conn| crate::strategy::get_active_strategy(conn)) {
+        if let Some(previous) = previous {
+            if let Some(i) = pool.iter().position(|s| s.id == previous.id) {
+                pool.swap(0, i);
+            }
+        }
+    }
+    let _ = with_db(app, |conn| {
+        for strategy in &pool {
+            crate::strategy::insert_strategy_if_new(conn, strategy)?;
+        }
+        Ok(())
+    });
+    Ok(pool)
+}
+
 /// Loads the current strategy pool and runs a finite, user-triggered scan
 /// against `DEFAULT_TARGETS`. There are no startup, network, health-check,
 /// or watchdog callers.
@@ -431,7 +465,15 @@ pub async fn run_default_rescan(app: &AppHandle) -> AppResult<Strategy> {
         emit_benchmark_cancelled(app);
         return Err(scan_cancelled_error());
     }
-    let pool = with_db(app, |conn| crate::strategy::load_pool(conn, None))?;
+    let paths = crate::zapret::resolve_paths(app)?;
+    let pool = if paths.uses_v2() {
+        current_bat_pool(app, &paths.root)?
+    } else {
+        with_db(app, |conn| crate::strategy::load_pool(conn, None))?
+            .into_iter()
+            .filter(|s| !crate::strategies::is_batch(&s.id))
+            .collect()
+    };
     if pool.is_empty() {
         return Err(AppError::Msg("Hydra: пул стратегий пуст".into()));
     }
@@ -594,10 +636,7 @@ pub async fn run_benchmark(
     }
 }
 
-async fn restore_previous_hydra(
-    app: &AppHandle,
-    previous_hydra: Option<&(Strategy, Vec<String>)>,
-) {
+async fn restore_previous_hydra(app: &AppHandle, previous_hydra: Option<&(Strategy, Vec<String>)>) {
     if let Some((previous, previous_targets)) = previous_hydra {
         let _ = activate_in_production(app, previous, previous_targets).await;
     } else {
@@ -780,10 +819,8 @@ mod tests {
 
     #[test]
     fn materializes_large_payloads_to_keep_windows_command_short() {
-        let root = std::env::temp_dir().join(format!(
-            "fn-hydra-payload-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("fn-hydra-payload-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut args = vec![
@@ -802,18 +839,15 @@ mod tests {
 
     #[test]
     fn every_builtin_fits_the_windows_command_line_after_materializing_payloads() {
-        let root = std::env::temp_dir().join(format!(
-            "fn-hydra-command-test-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("fn-hydra-command-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let hostlist = root.join("hydra-target.txt");
         let targets = vec!["discord.com".to_string(), "www.youtube.com".to_string()];
 
         for strategy in crate::strategy::load_builtin_strategies() {
-            let mut args =
-                winws_mapper::build_winws_args(&strategy.params, &targets, &hostlist);
+            let mut args = winws_mapper::build_winws_args(&strategy.params, &targets, &hostlist);
             materialize_inline_payloads(&mut args, &root).unwrap();
             let command_len = args.iter().map(|arg| arg.len() + 1).sum::<usize>();
             assert!(

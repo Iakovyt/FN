@@ -75,7 +75,7 @@
     <Toggle on={config.gamingMode} on:change={(e) => dispatch("gaming", e.detail)} />
   </div>
   <div class="row">
-    <span><RefreshCw size={14} strokeWidth={1.8} /> Автообновление стратегий</span>
+    <span><RefreshCw size={14} strokeWidth={1.8} /> Автообновление компонентов</span>
     <Toggle on={config.autoUpdate} on:change={(e) => dispatch("autoUpdate", e.detail)} />
   </div>
   <div class="row">

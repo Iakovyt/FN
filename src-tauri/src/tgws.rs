@@ -10,6 +10,7 @@ use crate::proc;
 use crate::state::AppState;
 
 const MODULE: &str = "tgws";
+pub const PROXY_VERSION: &str = "1.12.0";
 const HEADLESS_BINARY: &str = "TgWsProxy_headless.exe";
 const LEGACY_TRAY_BINARY: &str = "TgWsProxy_windows.exe";
 
@@ -35,20 +36,44 @@ fn find_exe(root: &Path) -> Option<PathBuf> {
 // ---- Install ------------------------------------------------------------
 
 pub async fn ensure_installed(app: &AppHandle) -> AppResult<PathBuf> {
-    let destination = install_root(app)?;
+    let base = install_root(app)?;
+    let destination = base.join(PROXY_VERSION);
     if let Some(bin) = find_exe(&destination) {
         return Ok(bin);
     }
 
     if let Some(source) = packaged_root(app) {
+        let marker = std::fs::read_to_string(source.join(".fn-bundled-version"))?;
+        if marker.trim() != PROXY_VERSION {
+            return Err(AppError::Msg(
+                "Версия TGWS в установщике не соответствует сборке FN".into(),
+            ));
+        }
+        let source = source.join(HEADLESS_BINARY);
         let destination_clone = destination.clone();
-        tokio::task::spawn_blocking(move || {
-            crate::config::copy_dir_all(&source, &destination_clone)
+        tokio::task::spawn_blocking(move || -> AppResult<()> {
+            std::fs::create_dir_all(&destination_clone)?;
+            let target = destination_clone.join(HEADLESS_BINARY);
+            let staged =
+                destination_clone.join(format!("{HEADLESS_BINARY}.{}.tmp", std::process::id()));
+            std::fs::copy(source, &staged)?;
+            match std::fs::rename(&staged, &target) {
+                Ok(()) => Ok(()),
+                Err(_) if target.is_file() => {
+                    let _ = std::fs::remove_file(staged);
+                    Ok(())
+                }
+                Err(error) => Err(error.into()),
+            }
         })
         .await
         .map_err(|e| AppError::Msg(e.to_string()))??;
         if let Some(bin) = find_exe(&destination) {
-            proc::log(app, MODULE, "Встроенный TGWS готов");
+            proc::log(
+                app,
+                MODULE,
+                format!("Встроенный TGWS {PROXY_VERSION} готов"),
+            );
             return Ok(bin);
         }
     }
@@ -109,18 +134,7 @@ pub async fn start(app: &AppHandle) -> AppResult<()> {
 
     let mut cmd = Command::new(&bin);
     cmd.current_dir(bin.parent().unwrap_or(&bin))
-        .args([
-            "--host",
-            &host,
-            "--port",
-            &port_text,
-            "--secret",
-            &secret,
-            "--dc-ip",
-            "2:149.154.167.220",
-            "--dc-ip",
-            "4:149.154.167.220",
-        ])
+        .args(["--host", &host, "--port", &port_text, "--secret", &secret])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     #[cfg(windows)]

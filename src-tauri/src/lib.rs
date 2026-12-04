@@ -144,7 +144,6 @@ fn spawn_stats_task(handle: tauri::AppHandle) {
 fn spawn_autoupdate_task(handle: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(UPDATE_INTERVAL_SECS));
-        interval.tick().await; // consume the immediate first tick
         loop {
             interval.tick().await;
             let auto = handle
@@ -155,7 +154,12 @@ fn spawn_autoupdate_task(handle: tauri::AppHandle) {
                 .zapret
                 .auto_update;
             if auto {
-                let _ = zapret::update_lists(&handle).await;
+                if let Err(error) = zapret::update_lists(&handle).await {
+                    crate::proc::log(&handle, "zapret", format!("Автообновление Zapret: {error}"));
+                }
+                if !handle.state::<AppState>().tgws_running() {
+                    let _ = tgws::ensure_installed(&handle).await;
+                }
             }
         }
     });
@@ -192,6 +196,5 @@ fn spawn_bootstrap_task(handle: tauri::AppHandle, cfg: config::AppConfig) {
         }
         let current = handle.state::<AppState>().config.lock().unwrap().clone();
         let _ = config::save(&handle, &current);
-
     });
 }

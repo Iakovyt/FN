@@ -77,7 +77,7 @@ pub fn sync_builtin_strategies(conn: &Connection) -> AppResult<usize> {
     Ok(inserted)
 }
 
-fn insert_strategy_if_new(conn: &Connection, strategy: &Strategy) -> AppResult<bool> {
+pub(crate) fn insert_strategy_if_new(conn: &Connection, strategy: &Strategy) -> AppResult<bool> {
     let params_json = serde_json::to_string(&strategy.params)?;
     let changed = conn.execute(
         "INSERT OR IGNORE INTO strategies

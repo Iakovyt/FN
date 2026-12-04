@@ -10,10 +10,22 @@ if (-not (Test-Path $resultsDir)) { New-Item -ItemType Directory -Path $resultsD
 function Get-IpsetStatus {
     $listFile = Join-Path $listsDir "ipset-all.txt"
     if (-not (Test-Path $listFile)) { return "none" }
-    $lineCount = (Get-Content $listFile | Measure-Object -Line).Lines
-    if ($lineCount -eq 0) { return "any" }
-    $hasDummy = Get-Content $listFile | Select-String -Pattern "203\.0\.113\.113/32" -Quiet
-    if ($hasDummy) { return "none" } else { return "loaded" }
+    $raw = [IO.File]::ReadAllText($listFile)
+    if ([string]::IsNullOrWhiteSpace($raw)) { return "any" }
+    if ($raw -match '203\.0\.113\.113/32') { return "none" }
+    return "loaded"
+}
+
+function Wait-WinwsReady {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.ElapsedMilliseconds -lt 5000) {
+        if (Get-Process -Name "winws2" -ErrorAction SilentlyContinue) {
+            Start-Sleep -Milliseconds 300
+            return $true
+        }
+        Start-Sleep -Milliseconds 200
+    }
+    return $false
 }
 
 function Set-IpsetMode {
@@ -37,12 +49,28 @@ function Set-IpsetMode {
     }
 }
 
+# Pause that tolerates stray keystrokes and non-interactive hosts.
+# Tests run for minutes, so any key pressed meanwhile stays in the console
+# input buffer and would be swallowed instantly by a bare ReadKey.
+function Wait-AnyKey {
+    param([string]$message = "Press any key to close...")
+    Write-Host $message -ForegroundColor Yellow
+    try {
+        while ([System.Console]::KeyAvailable) { [void][System.Console]::ReadKey($true) }
+        [void][System.Console]::ReadKey($true)
+    } catch {
+        # No interactive console (stdin redirected): ReadKey throws here
+        [void](Read-Host)
+    }
+}
+
 trap {
     Write-Host "[ERROR] Script interrupted. Restoring ipset..." -ForegroundColor Red
     if ($originalIpsetStatus -and $originalIpsetStatus -ne "any") {
         Set-IpsetMode -mode "restore"
     }
     Remove-Item -Path $ipsetFlagFile -ErrorAction SilentlyContinue
+    Wait-AnyKey
     break
 }
 
@@ -78,11 +106,16 @@ function Convert-Target {
 # DPI checker defaults (override via MONITOR_* env vars like in monitor.ps1)
 $dpiTimeoutSeconds = 5
 $dpiRangeBytes = 65536
-$dpiMaxParallel = 8
+$defaultMaxParallel = [Math]::Min(16, [Math]::Max(8, [Environment]::ProcessorCount * 2))
+$dpiMaxParallel = $defaultMaxParallel
 $dpiCustomHost = $env:MONITOR_HOST
 if ($env:MONITOR_TIMEOUT) { [int]$dpiTimeoutSeconds = $env:MONITOR_TIMEOUT }
 if ($env:MONITOR_RANGE) { [int]$dpiRangeBytes = $env:MONITOR_RANGE }
 if ($env:MONITOR_MAX_PARALLEL) { [int]$dpiMaxParallel = $env:MONITOR_MAX_PARALLEL }
+$standardCurlTimeout = 4
+$standardMaxParallel = $defaultMaxParallel
+if ($env:TEST_CURL_TIMEOUT) { [int]$standardCurlTimeout = $env:TEST_CURL_TIMEOUT }
+if ($env:TEST_MAX_PARALLEL) { [int]$standardMaxParallel = $env:TEST_MAX_PARALLEL }
 
 function Get-DpiSuite {
     # Suite sourced from https://github.com/hyperion-cs/dpi-checkers (Apache-2.0 license)
@@ -159,8 +192,10 @@ function Invoke-DpiSuite {
 
         foreach ($test in $tests) {
             $curlArgs = @(
+                "-q", "--noproxy", "*",
                 "--range", $rangeSpec,
                 "-m", $TimeoutSeconds,
+                "--connect-timeout", ([Math]::Min(3, $TimeoutSeconds)),
                 "-w", "%{http_code} %{size_upload} %{size_download} %{time_total}",
                 "-o", "NUL",
                 "-X", "POST",
@@ -168,7 +203,7 @@ function Invoke-DpiSuite {
                 "-s"
             ) + $test.Args + @("https://$($target.Host)")
 
-            $output = $payload | curl.exe @curlArgs 2>&1
+            $output = & curl.exe @curlArgs 2>&1
             $exit = $LASTEXITCODE
             $text = ($output | Out-String).Trim()
 
@@ -251,7 +286,7 @@ function Invoke-DpiSuite {
     foreach ($rs in $runspaces) {
         # Wait for the runspace to complete with a small grace period beyond curl's timeout
         try {
-            $waitMs = ([int]$TimeoutSeconds + 5) * 1000
+            $waitMs = (([int]$TimeoutSeconds * 3) + 5) * 1000
             $handle = $rs.Handle
             if ($handle -and $handle.AsyncWaitHandle) {
                 $completed = $handle.AsyncWaitHandle.WaitOne($waitMs)
@@ -299,6 +334,7 @@ function Invoke-DpiSuite {
     }
     $runspacePool.Close()
     $runspacePool.Dispose()
+    Remove-Item -LiteralPath $payloadFile -Force -ErrorAction SilentlyContinue
 
     if ($warnDetected) {
         Write-Host ""
@@ -363,12 +399,11 @@ if (Test-ZapretServiceConflict) {
 if ($hasErrors) {
     Write-Host ""
     Write-Host "Fix the errors above and rerun." -ForegroundColor Yellow
-    Write-Host "Press any key to exit..." -ForegroundColor Yellow
-    [void][System.Console]::ReadKey($true)
+    Wait-AnyKey -message "Press any key to exit..."
     exit 1
 }
 
-$dpiTargets = Build-DpiTargets -CustomHost $dpiCustomHost
+$dpiTargets = @()
 
 # Config
 $targetDir = $rootDir
@@ -493,6 +528,10 @@ if ($mode -eq 'select') {
     $batFiles = @($selected)
 }
 
+if ($testType -eq 'dpi') {
+    $dpiTargets = @(Build-DpiTargets -CustomHost $dpiCustomHost)
+}
+
 # Load targets once for standard mode
 $targetList = @()
 $maxNameLen = 10
@@ -543,20 +582,19 @@ if ($testType -eq 'standard') {
 # Ensure we have configs to run
 if (-not $batFiles -or $batFiles.Count -eq 0) {
     Write-Host "[ERROR] No general*.bat files found" -ForegroundColor Red
-    Write-Host "Press any key to exit..." -ForegroundColor Yellow
-    [void][System.Console]::ReadKey($true)
+    Wait-AnyKey -message "Press any key to exit..."
     exit 1
 }
 
-# Stop winws
+# Stop winws/winws2
 function Stop-Zapret {
-    Get-Process -Name "winws" -ErrorAction SilentlyContinue | Stop-Process -Force
+    Get-Process -Name "winws", "winws2" -ErrorAction SilentlyContinue | Stop-Process -Force
 }
 
-# Capture/restore running winws instances to return user ipset/config
+# Capture/restore running winws2 instances to return user ipset/config
 function Get-WinwsSnapshot {
     try {
-        return Get-CimInstance Win32_Process -Filter "Name='winws.exe'" |
+        return Get-CimInstance Win32_Process -Filter "Name='winws2.exe'" |
             Select-Object ProcessId, CommandLine, ExecutablePath
     } catch {
         return @()
@@ -571,7 +609,7 @@ function Restore-WinwsSnapshot {
     $current = @()
     try { $current = (Get-WinwsSnapshot).CommandLine } catch { $current = @() }
 
-    Write-Host "[INFO] Restoring previously running winws instances..." -ForegroundColor DarkGray
+    Write-Host "[INFO] Restoring previously running winws2 instances..." -ForegroundColor DarkGray
     foreach ($p in $snapshot) {
         if (-not $p.ExecutablePath) { continue }
 
@@ -579,18 +617,78 @@ function Restore-WinwsSnapshot {
         if ($current -and $current -contains $p.CommandLine) { continue }
 
         $exe = $p.ExecutablePath
-        $processArgs = ""
-        if ($p.CommandLine) {
-            $quotedExe = '"' + $exe + '"'
-            if ($p.CommandLine.StartsWith($quotedExe)) {
-                $processArgs = $p.CommandLine.Substring($quotedExe.Length).Trim()
-            } elseif ($p.CommandLine.StartsWith($exe)) {
-                $processArgs = $p.CommandLine.Substring($exe.Length).Trim()
-            }
+
+        # Split the program token off the command line to recover the arguments.
+        # A quoted token is unambiguous; an unquoted one may contain spaces, so
+        # fall back to the known executable path before guessing at whitespace.
+        $processArgs = $null
+        if ($p.CommandLine -match '(?s)^\s*"[^"]*"\s*(.*)$') {
+            $processArgs = $matches[1].Trim()
+        } elseif ($p.CommandLine -and $p.CommandLine.StartsWith($exe, [StringComparison]::OrdinalIgnoreCase)) {
+            $processArgs = $p.CommandLine.Substring($exe.Length).Trim()
+        } elseif ($p.CommandLine -match '(?s)^\s*\S+\s*(.*)$') {
+            $processArgs = $matches[1].Trim()
         }
 
-        Start-Process -FilePath $exe -ArgumentList $processArgs -WorkingDirectory (Split-Path $exe -Parent) -WindowStyle Minimized | Out-Null
+        if (-not $processArgs) {
+            Write-Host "[WARN] Could not read arguments of previous winws2 instance ($exe); skipping restore." -ForegroundColor Yellow
+            continue
+        }
+
+        try {
+            Start-Process -FilePath $exe -ArgumentList $processArgs -WorkingDirectory (Split-Path $exe -Parent) -WindowStyle Minimized | Out-Null
+        } catch {
+            Write-Host "[WARN] Failed to restore previous winws2 instance ($exe): $_" -ForegroundColor Yellow
+        }
     }
+}
+
+function Get-TestReportHeader {
+    param(
+        [string]$ServiceFile,
+        [DateTimeOffset]$StartedAt,
+        [string]$TestType,
+        [string]$IpsetStatus,
+        [int]$TestedConfigCount,
+        [int]$SelectedConfigCount,
+        [int]$TargetCount
+    )
+
+    $zapretVersion = "unknown"
+    try {
+        $versionMatch = Select-String -LiteralPath $ServiceFile -Pattern '^\s*@?set\s+"LOCAL_VERSION=([^"\s]+)"\s*$' -ErrorAction Stop |
+            Select-Object -First 1
+        if ($versionMatch) { $zapretVersion = $versionMatch.Matches[0].Groups[1].Value }
+    } catch { }
+
+    $windows = "unknown"
+    try {
+        $os = Get-CimInstance -ClassName Win32_OperatingSystem -Property Caption, BuildNumber -OperationTimeoutSec 5 -ErrorAction Stop
+        if ($os.Caption) {
+            $windows = $os.Caption.Trim()
+            if ($os.BuildNumber) { $windows += " (build $($os.BuildNumber))" }
+        }
+    } catch { }
+
+    $curlVersion = "unknown"
+    try {
+        $curlVersionOutput = @(& curl.exe --version 2>$null)
+        if ($LASTEXITCODE -eq 0 -and $curlVersionOutput.Count -gt 0 -and $curlVersionOutput[0] -match '^curl\s+(.+)$') {
+            $curlVersion = $Matches[1].Trim()
+        }
+    } catch { }
+
+    "=== ZAPRET TEST REPORT ==="
+    "Zapret     : $zapretVersion"
+    "Started    : $($StartedAt.ToString('yyyy-MM-dd HH:mm:ss zzz', [Globalization.CultureInfo]::InvariantCulture))"
+    "Test type  : $TestType"
+    "IPSet      : $IpsetStatus"
+    "Configs    : $TestedConfigCount of $SelectedConfigCount tested"
+    "Targets    : $TargetCount per config"
+    "Windows    : $windows"
+    "PowerShell : $($PSVersionTable.PSVersion)"
+    "curl       : $curlVersion"
+    ""
 }
 
 $env:NO_UPDATE_CHECK = "1"
@@ -604,15 +702,19 @@ Write-Host "                 Total configs: $($batFiles.Count.ToString().PadLeft
 Write-Host "============================================================" -ForegroundColor Cyan
 
 try {
-    # Save original ipset status and switch to 'any' for accurate DPI tests
+    # IPSet setup
     if (($originalIpsetStatus -ne "any") -and ($testType -eq 'dpi')) {
         Write-Host "[WARNING] Ipset is in '$originalIpsetStatus' mode. Switching to 'any' for accurate DPI tests..." -ForegroundColor Yellow
         Set-IpsetMode -mode "any"
-        # Create flag file to indicate ipset was switched
         "" | Out-File -FilePath $ipsetFlagFile -Encoding UTF8
     }
+    $testIpsetStatus = "unknown"
+    try { $testIpsetStatus = Get-IpsetStatus } catch { }
+    $testStartedAt = [DateTimeOffset]::Now
+
     Write-Host "[WARNING] Tests may take several minutes to complete. Please wait..." -ForegroundColor Yellow
 
+    $failedConfigs = @()
     $configNum = 0
     foreach ($file in $batFiles) {
     $configNum++
@@ -629,13 +731,18 @@ try {
     $proc = Start-Process -FilePath "cmd.exe" -ArgumentList "/c `"$($file.FullName)`"" -WorkingDirectory $targetDir -PassThru -WindowStyle Minimized
     
     # Wait init
-    Start-Sleep -Seconds 5
+    if (-not $proc -or -not (Wait-WinwsReady)) {
+        $failedConfigs += $file.Name
+        Write-Host "  > Strategy failed to start (winws2 process not found). Skipping..." -ForegroundColor Red
+        if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        continue
+    }
     
     if ($testType -eq 'standard') {
-        $curlTimeoutSeconds = 5
+        $curlTimeoutSeconds = $standardCurlTimeout
 
         # Parallel target checks via runspace pool (faster than jobs)
-        $maxParallel = 8
+        $maxParallel = $standardMaxParallel
         $runspacePool = [runspacefactory]::CreateRunspacePool(1, $maxParallel)
         $runspacePool.Open()
 
@@ -651,7 +758,7 @@ try {
                     @{ Label = "TLS1.3"; Args = @("--tlsv1.3", "--tls-max", "1.3") }
                 )
 
-                $baseArgs = @("-I", "-s", "-m", $curlTimeoutSeconds, "-o", "NUL", "-w", "%{http_code}", "--show-error")
+                $baseArgs = @("-q", "--noproxy", "*", "-I", "-s", "-m", $curlTimeoutSeconds, "--connect-timeout", ([Math]::Min(2, $curlTimeoutSeconds)), "-o", "NUL", "-w", "%{http_code}", "--show-error")
                 foreach ($test in $tests) {
                     try {
                         $curlArgs = $baseArgs + $test.Args
@@ -691,12 +798,19 @@ try {
 
             $pingResult = "n/a"
             if ($t.PingTarget) {
+                $ping = $null
                 try {
-                    $pings = Test-Connection -ComputerName $t.PingTarget -Count 3 -ErrorAction Stop
-                    $avg = ($pings | Measure-Object -Property ResponseTime -Average).Average
-                    $pingResult = "{0:N0} ms" -f $avg
+                    $ping = New-Object System.Net.NetworkInformation.Ping
+                    $reply = $ping.Send($t.PingTarget, 1000)
+                    if ($reply.Status -eq [System.Net.NetworkInformation.IPStatus]::Success) {
+                        $pingResult = "{0:N0} ms" -f $reply.RoundtripTime
+                    } else {
+                        $pingResult = "Timeout"
+                    }
                 } catch {
                     $pingResult = "Timeout"
+                } finally {
+                    if ($ping) { $ping.Dispose() }
                 }
             }
 
@@ -727,7 +841,7 @@ try {
         $targetResults = @()
         foreach ($rs in $runspaces) {
             try {
-                $waitMs = ([int]$curlTimeoutSeconds + 5) * 1000
+                $waitMs = (([int]$curlTimeoutSeconds * 3) + 5) * 1000
                 $handle = $rs.Handle
                 if ($handle -and $handle.AsyncWaitHandle) {
                     $completed = $handle.AsyncWaitHandle.WaitOne($waitMs)
@@ -836,10 +950,16 @@ try {
         }
     }
 
+    $configsInTestOrder = foreach ($res in $globalResults) {
+        if ($analytics.ContainsKey($res.Config)) {
+            $res.Config
+        }
+    }
+
     Write-Host ""
     Write-Host "=== ANALYTICS ===" -ForegroundColor Cyan
     $maxConfigLen = ($analytics.Keys | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum
-    foreach ($config in $analytics.Keys) {
+    foreach ($config in $configsInTestOrder) {
         $a = $analytics[$config]
         $configPadded = $config.PadRight($maxConfigLen)
         if ($a.ContainsKey('PingOK')) {
@@ -875,25 +995,41 @@ try {
         }
     }
     Write-Host ""
-    Write-Host "Best config: $bestConfig" -ForegroundColor Green
+    Write-Host "Best strategy: $bestConfig" -ForegroundColor Green
     Write-Host ""
 
-    # Save to file
+    # Test report
     $dateStr = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
     $resultFile = Join-Path $resultsDir "test_results_$dateStr.txt"
-    # Clear file
-    "" | Out-File $resultFile -Encoding UTF8
+    $resultLines = New-Object System.Collections.Generic.List[string]
+    $targetCount = if ($testType -eq "dpi") { $dpiTargets.Count } else { $targetList.Count }
+    $testedConfigCount = @($globalResults | Where-Object { $_.Results }).Count
+    $reportHeader = Get-TestReportHeader -ServiceFile (Join-Path $rootDir "service.bat") -StartedAt $testStartedAt `
+        -TestType $testType -IpsetStatus $testIpsetStatus -TestedConfigCount $testedConfigCount `
+        -SelectedConfigCount $batFiles.Count -TargetCount $targetCount
+    $resultLines.AddRange([string[]]$reportHeader)
+
+    if ($failedConfigs.Count -gt 0) {
+        [void]$resultLines.Add("=== STRATEGIES THAT FAILED TO START ===")
+        $resultLines.AddRange([string[]]$failedConfigs)
+        [void]$resultLines.Add("")
+    }
+
+    $maxHttpLen = [int]($globalResults | Where-Object { $_.Type -eq 'standard' } |
+        ForEach-Object { $_.Results } | ForEach-Object { ($_.HttpTokens -join ' ').Length } |
+        Measure-Object -Maximum).Maximum
+
     foreach ($res in $globalResults) {
         $config = $res.Config
         $type = $res.Type
         $results = $res.Results
-        Add-Content $resultFile "Config: $config (Type: $type)"
+        [void]$resultLines.Add("Config: $config (Type: $type)")
         if ($type -eq 'standard') {
             foreach ($targetRes in $results) {
-                $name = $targetRes.Name
-                $http = $targetRes.HttpTokens -join ' '
+                $name = $targetRes.Name.PadRight($maxNameLen)
+                $http = ($targetRes.HttpTokens -join ' ').PadRight($maxHttpLen)
                 $ping = $targetRes.PingResult
-                Add-Content $resultFile "  $name : $http | Ping: $ping"
+                [void]$resultLines.Add("  $name : $http | Ping: $ping")
             }
         } elseif ($type -eq 'dpi') {
             foreach ($targetRes in $results) {
@@ -901,9 +1037,9 @@ try {
                 $provider = $targetRes.Provider
                 $country = $targetRes.Country
                 if ($country) {
-                    Add-Content $resultFile "  Target: [$country] $id ($provider)"
+                    [void]$resultLines.Add("  Target: [$country] $id ($provider)")
                 } else {
-                    Add-Content $resultFile "  Target: $id ($provider)"
+                    [void]$resultLines.Add("  Target: $id ($provider)")
                 }
                 foreach ($line in $targetRes.Lines) {
                     $test = $line.TestLabel
@@ -912,17 +1048,17 @@ try {
                     $down = $line.DownKB
                     $time = $line.Time
                     $status = $line.Status
-                    Add-Content $resultFile "    ${test}: code=${code}  up=${up} KB  down=${down} KB  time=${time}s  status=${status}"
+                    [void]$resultLines.Add("    ${test}: code=${code}  up=${up} KB  down=${down} KB  time=${time}s  status=${status}")
                 }
             }
         }
-        Add-Content $resultFile ""
+        [void]$resultLines.Add("")
     }
 
     # Add analytics
-    Add-Content $resultFile "=== ANALYTICS ==="
+    [void]$resultLines.Add("=== ANALYTICS ===")
     $maxConfigLen = ($analytics.Keys | ForEach-Object { $_.Length } | Measure-Object -Maximum).Maximum
-    foreach ($config in $analytics.Keys) {
+    foreach ($config in $configsInTestOrder) {
         $a = $analytics[$config]
         $configPadded = $config.PadRight($maxConfigLen)
         if ($a.ContainsKey('PingOK')) {
@@ -932,10 +1068,11 @@ try {
             $line = "{0} : OK: {1,3}, FAIL: {2,3}, UNSUP: {3,3}, BLOCKED: {4,3}" -f `
                 $configPadded, $a.OK, $a.FAIL, $a.UNSUPPORTED, $a.LIKELY_BLOCKED
         }
-        Add-Content $resultFile $line
+        [void]$resultLines.Add($line)
     }
 
-    Add-Content $resultFile "Best strategy: $bestConfig"
+    [void]$resultLines.Add("Best strategy: $bestConfig")
+    $resultLines | Set-Content $resultFile -Encoding UTF8
 
     Write-Host "Results saved to $resultFile" -ForegroundColor Green
 
@@ -955,7 +1092,6 @@ try {
     Remove-Item -Path $ipsetFlagFile -ErrorAction SilentlyContinue
 }
 
-    Write-Host "Press any key to close..." -ForegroundColor Yellow
-    [void][System.Console]::ReadKey($true)
+    Wait-AnyKey
     exit
 }

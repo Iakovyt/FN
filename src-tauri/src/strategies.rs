@@ -24,7 +24,16 @@ pub struct ZapretPaths {
 
 impl ZapretPaths {
     pub fn winws(&self) -> PathBuf {
-        self.bin.join("winws.exe")
+        let next = self.bin.join("winws2.exe");
+        if next.is_file() {
+            next
+        } else {
+            self.bin.join("winws.exe")
+        }
+    }
+
+    pub fn uses_v2(&self) -> bool {
+        self.bin.join("winws2.exe").is_file()
     }
 
     /// A file under `lists/`, or `None` when it does not exist on disk.
@@ -76,7 +85,9 @@ pub fn list_for_root(root: &Path) -> AppResult<Vec<StrategyInfo>> {
             let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
                 continue;
             };
-            if file_name.eq_ignore_ascii_case("service.bat") || !batch_has_winws(&path) {
+            if file_name.eq_ignore_ascii_case("service.bat")
+                || !batch_matches_engine(&path, root_has_v2(root))
+            {
                 continue;
             }
             batches.push(StrategyInfo {
@@ -94,7 +105,7 @@ pub fn list_for_root(root: &Path) -> AppResult<Vec<StrategyInfo>> {
 
     batches.sort_by_key(|strategy| strategy.name.to_ascii_lowercase());
     let mut out = Vec::new();
-    if batches.is_empty() {
+    if batches.is_empty() && !root_has_v2(root) {
         out.extend(fallback_list());
     } else {
         out.extend(batches);
@@ -130,7 +141,8 @@ pub fn is_known(id: &str) -> bool {
 }
 
 pub fn is_known_for_root(id: &str, root: &Path) -> bool {
-    is_known(id) || batch_file(root, id).is_some_and(|path| batch_has_winws(&path))
+    (!root_has_v2(root) && is_known(id))
+        || batch_file(root, id).is_some_and(|path| batch_matches_engine(&path, root_has_v2(root)))
 }
 
 pub fn is_batch(id: &str) -> bool {
@@ -147,22 +159,41 @@ fn batch_file(root: &Path, id: &str) -> Option<PathBuf> {
     path.is_file().then_some(path)
 }
 
-fn batch_has_winws(path: &Path) -> bool {
-    std::fs::read(path)
-        .ok()
-        .map(|bytes| {
-            String::from_utf8_lossy(&bytes)
-                .to_ascii_lowercase()
-                .contains("winws.exe")
-        })
-        .unwrap_or(false)
+fn root_has_v2(root: &Path) -> bool {
+    root.join("bin").join("winws2.exe").is_file() || root.join("winws2.exe").is_file()
+}
+
+fn invocation(line: &str) -> Option<(usize, usize, bool)> {
+    let line = line.trim();
+    let lower = line.to_ascii_lowercase();
+    if lower.starts_with("::") || lower.starts_with("rem ") {
+        return None;
+    }
+    for (name, v2) in [("winws2.exe", true), ("winws.exe", false)] {
+        if let Some(i) = lower.find(name) {
+            let after = i + name.len();
+            if lower[after..].starts_with('"') || lower[after..].starts_with(char::is_whitespace) {
+                return Some((i, after, v2));
+            }
+        }
+    }
+    None
+}
+
+fn batch_matches_engine(path: &Path, v2: bool) -> bool {
+    std::fs::read(path).ok().is_some_and(|data| {
+        String::from_utf8_lossy(&data)
+            .lines()
+            .filter_map(invocation)
+            .any(|(_, _, modern)| modern == v2)
+    })
 }
 
 /// Extract the continued winws command from a Flowseal-style strategy BAT.
 /// winws is then spawned directly, keeping process ownership inside the app.
 pub fn build_batch_args(id: &str, paths: &ZapretPaths) -> AppResult<Vec<String>> {
     let path = batch_file(&paths.root, id)
-        .filter(|path| batch_has_winws(path))
+        .filter(|path| batch_matches_engine(path, paths.uses_v2()))
         .ok_or_else(|| AppError::Msg(format!("Стратегия не найдена: {id}")))?;
     let bytes = std::fs::read(&path)?;
     let text = String::from_utf8_lossy(&bytes);
@@ -179,9 +210,19 @@ pub fn build_batch_args(id: &str, paths: &ZapretPaths) -> AppResult<Vec<String>>
     let expanded = command
         .replace("%BIN%", &bin)
         .replace("%LISTS%", &lists)
+        .replace("%LUA%", &with_trailing_separator(&paths.root.join("lua")))
+        // The optional upstream service-specific WS profile is not exposed by FN.
+        .replace("%YoutubeWSOptions%", "")
+        .replace("%YoutubeWSProfile%", "")
         .replace("%GameFilterTCP%", game_tcp)
         .replace("%GameFilterUDP%", game_udp);
     let args = split_command_line(&expanded);
+    if args.iter().any(|arg| arg.contains('%')) {
+        return Err(AppError::Msg(format!(
+            "Неподдерживаемая переменная в стратегии: {}",
+            path.display()
+        )));
+    }
     if args.is_empty() {
         return Err(AppError::Msg(format!(
             "Пустая стратегия: {}",
@@ -202,12 +243,17 @@ pub(crate) fn extract_winws_command(text: &str) -> Option<String> {
 
     for line in text.lines() {
         let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("::")
+            || trimmed.to_ascii_lowercase().starts_with("rem ")
+        {
+            continue;
+        }
         if !collecting {
-            let lower = trimmed.to_ascii_lowercase();
-            let Some(index) = lower.find("winws.exe") else {
+            let Some((_, end, _)) = invocation(trimmed) else {
                 continue;
             };
-            let mut rest = &trimmed[index + "winws.exe".len()..];
+            let mut rest = &trimmed[end..];
             if let Some(without_quote) = rest.strip_prefix('"') {
                 rest = without_quote;
             }
@@ -376,29 +422,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_batch_strategies_are_discovered_and_parsed() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    fn bundled_v2_strategies_discover_and_parse() {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources")
             .join("zapret");
+        let root = std::env::temp_dir().join(format!("fn v2 strategies {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/winws2.exe"), b"fixture only").unwrap();
+        std::fs::write(root.join("bin/winws.exe"), b"legacy fixture").unwrap();
+        for entry in std::fs::read_dir(source).unwrap().filter_map(Result::ok) {
+            let name = entry.file_name();
+            if name.to_string_lossy().ends_with(".bat") {
+                std::fs::copy(entry.path(), root.join(name)).unwrap();
+            }
+        }
+        std::fs::write(root.join("old.bat"), "winws.exe --old").unwrap();
         let strategies = list_for_root(&root).expect("strategy list");
-        assert!(strategies.len() > 10);
-        assert!(!strategies.iter().any(|strategy| strategy.name == "service"));
-        assert!(
-            strategies.iter().all(|strategy| !strategy.auto),
-            "the regular picker must contain only concrete strategies"
-        );
-
-        let selected = strategies
+        assert!(strategies.len() >= 22);
+        assert!(strategies
             .iter()
-            .find(|strategy| strategy.id == "bat:general (ALT).bat")
-            .expect("general ALT strategy");
+            .all(|s| !s.auto && s.name != "service" && s.name != "old"));
         let paths = ZapretPaths {
             root: root.clone(),
             bin: root.join("bin"),
             lists: root.join("lists"),
         };
-        let args = build_batch_args(&selected.id, &paths).expect("batch arguments");
-        assert!(args.iter().any(|arg| arg.starts_with("--wf-tcp=")));
-        assert!(args.iter().all(|arg| !arg.contains('%')));
+        assert_eq!(paths.winws(), root.join("bin/winws2.exe"));
+        for strategy in strategies {
+            let args = build_batch_args(&strategy.id, &paths).expect(&strategy.name);
+            assert!(
+                args.iter().any(|arg| arg.starts_with("--wf-tcp-out=")),
+                "{}",
+                strategy.name
+            );
+            assert!(args
+                .iter()
+                .any(|arg| arg.starts_with("--lua-init=@") && arg.contains("zapret-lib.lua")));
+            assert!(args.iter().filter(|arg| arg.as_str() == "--new").count() > 2);
+            assert!(args
+                .iter()
+                .all(|arg| !arg.contains('%') && !arg.contains('^')));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn continued_v2_batch_preserves_quoted_paths_and_blank_lines() {
+        let bat = "REM winws.exe --wrong\nstart \"zapret\" \"%BIN%winws2.exe\" --first ^\n\n--path=\"x y\" ^\n--last\necho ignored";
+        let args = split_command_line(&extract_winws_command(bat).unwrap());
+        assert_eq!(args, ["--first", "--path=x y", "--last"]);
+    }
+
+    #[test]
+    fn legacy_batch_command_still_parses() {
+        assert_eq!(
+            extract_winws_command("start \"zapret\" \"%BIN%winws.exe\" -- legacy").unwrap(),
+            "-- legacy"
+        );
     }
 }

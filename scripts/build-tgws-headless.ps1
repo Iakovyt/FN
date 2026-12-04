@@ -26,13 +26,10 @@ $workRoot = Join-Path $projectRoot ".build\tgws-headless"
 $venvRoot = Join-Path $workRoot "venv"
 $venvPython = Join-Path $venvRoot "Scripts\python.exe"
 $buildPython = $venvPython
-$archive = Join-Path $workRoot "source.zip"
-$sourceRoot = Join-Path $workRoot "source"
 $vendoredSource = Join-Path $projectRoot "src-tauri\resources\tgws\source"
 $distRoot = Join-Path $workRoot "dist"
 $buildRoot = Join-Path $workRoot "pyinstaller-build"
 $specRoot = Join-Path $workRoot "pyinstaller-spec"
-$sourceUrl = "https://sourceforge.net/projects/tg-ws-proxy.mirror/files/v1.8.1/source.zip/download"
 
 New-Item -ItemType Directory -Force $workRoot | Out-Null
 if (!(Test-Path $venvPython)) {
@@ -52,36 +49,17 @@ if (!(Test-Path $venvPython)) {
 & $buildPython -m pip install --disable-pip-version-check `
   "pyinstaller==6.16.0" `
   "cryptography==46.0.5" `
+  "httpx[http2]==0.28.1" `
   "pywin32-ctypes==0.2.3" `
   "setuptools==80.9.0"
 if ($LASTEXITCODE -ne 0) {
   throw "Failed to install TGWS build dependencies"
 }
 
-if (Test-Path (Join-Path $vendoredSource "proxy\tg_ws_proxy.py")) {
-  $tgwsSource = $vendoredSource
+if (!(Test-Path (Join-Path $vendoredSource "proxy\cf_h2.py"))) {
+  throw "Missing vendored TGWS v1.12.0 sources"
 }
-else {
-  if (!(Test-Path $archive)) {
-    & curl.exe --fail --location --retry 4 --retry-delay 2 --connect-timeout 30 --output $archive $sourceUrl
-    if ($LASTEXITCODE -ne 0 -or !(Test-Path $archive)) {
-      throw "Failed to download TGWS v1.8.1 source"
-    }
-  }
-
-  if (!(Test-Path $sourceRoot)) {
-    New-Item -ItemType Directory -Force $sourceRoot | Out-Null
-    Expand-Archive -LiteralPath $archive -DestinationPath $sourceRoot -Force
-  }
-
-  $entryPoint = Get-ChildItem $sourceRoot -Recurse -Filter "tg_ws_proxy.py" -File |
-    Where-Object { $_.Directory.Name -eq "proxy" } |
-    Select-Object -First 1
-  if (!$entryPoint) {
-    throw "TGWS source archive does not contain proxy\tg_ws_proxy.py"
-  }
-  $tgwsSource = $entryPoint.Directory.Parent.FullName
-}
+$tgwsSource = $vendoredSource
 $wrapper = Join-Path $PSScriptRoot "tgws_headless.py"
 
 New-Item -ItemType Directory -Force $distRoot, $buildRoot, $specRoot | Out-Null

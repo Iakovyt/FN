@@ -81,8 +81,13 @@ fn packaged_root(app: &AppHandle) -> Option<PathBuf> {
 }
 
 fn winws_in(root: &Path) -> Option<PathBuf> {
-    for p in [root.join("bin").join("winws.exe"), root.join("winws.exe")] {
-        if p.exists() {
+    for p in [
+        root.join("bin").join("winws2.exe"),
+        root.join("winws2.exe"),
+        root.join("bin").join("winws.exe"),
+        root.join("winws.exe"),
+    ] {
+        if p.is_file() {
             return Some(p);
         }
     }
@@ -286,10 +291,72 @@ pub fn is_installed(app: &AppHandle) -> bool {
     candidate_roots(app).iter().any(|r| winws_in(r).is_some())
 }
 
+fn install_bundle(source: &Path, destination: &Path) -> AppResult<()> {
+    let parent = destination
+        .parent()
+        .ok_or_else(|| AppError::Msg("Нет каталога для обновления".into()))?;
+    std::fs::create_dir_all(parent)?;
+    let backup = parent.join(".fn-zapret-previous");
+    if backup.exists() {
+        if destination.exists() {
+            return Err(AppError::Msg(format!(
+                "Осталась предыдущая копия Zapret: {}",
+                backup.display()
+            )));
+        }
+        std::fs::rename(&backup, destination)?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staged = parent.join(format!(".fn-zapret-stage-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&staged)?;
+    let result = (|| {
+        let had_installation = destination.is_dir();
+        if had_installation {
+            crate::config::copy_dir_all(destination, &staged)?;
+        }
+        merge_packaged_bundle(source, &staged)?;
+        if had_installation {
+            std::fs::rename(destination, &backup)?;
+        }
+        if let Err(error) = std::fs::rename(&staged, destination) {
+            if had_installation && std::fs::rename(&backup, destination).is_err() {
+                return Err(AppError::Msg(format!(
+                    "Сбой обновления: прежний Zapret сохранён в {}",
+                    backup.display()
+                )));
+            }
+            return Err(error.into());
+        }
+        if had_installation {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_dir_all(staged);
+    result
+}
+
 fn merge_packaged_bundle(source: &Path, destination: &Path) -> AppResult<()> {
     let next_version = bundle_version(source)
         .ok_or_else(|| AppError::Msg("Zapret bundle version marker is missing".into()))?;
     let had_runtime = winws_in(destination).is_some();
+    // Reject a malformed upgrade before modifying the working installation.
+    let engine = winws_in(source)
+        .ok_or_else(|| AppError::Msg("В архиве отсутствует исполняемый файл Zapret".into()))?;
+    if next_version.starts_with("2.")
+        && (engine.file_name() != Some(std::ffi::OsStr::new("winws2.exe"))
+            || !source.join("lua/zapret-lib.lua").is_file()
+            || !source.join("lua/zapret-antidpi.lua").is_file()
+            || !source.join("lua/blobs.lua").is_file()
+            || !source.join("general.bat").is_file())
+    {
+        return Err(AppError::Msg(
+            "Архив Zapret 2.x неполный: нужны winws2, Lua и general.bat".into(),
+        ));
+    }
     let update_checks_were_disabled = had_runtime
         && !destination
             .join("utils")
@@ -419,9 +486,20 @@ async fn ensure_installed_locked(app: &AppHandle) -> AppResult<InstallStatus> {
         if packaged_refresh_needed(&source, &destination) {
             proc::log(app, MODULE, "Обновление встроенного комплекта Запрета…");
             let destination_clone = destination.clone();
-            tokio::task::spawn_blocking(move || merge_packaged_bundle(&source, &destination_clone))
-                .await
-                .map_err(|e| AppError::Msg(e.to_string()))??;
+            let repaired =
+                tokio::task::spawn_blocking(move || install_bundle(&source, &destination_clone))
+                    .await
+                    .map_err(|e| AppError::Msg(e.to_string()))?;
+            if let Err(error) = repaired {
+                if winws_in(&destination).is_none() {
+                    return Err(error);
+                }
+                proc::log(
+                    app,
+                    MODULE,
+                    format!("Не удалось обновить Zapret, сохранён предыдущий: {error}"),
+                );
+            }
         }
 
         if winws_in(&destination).is_some() {
@@ -460,9 +538,7 @@ async fn ensure_installed_locked(app: &AppHandle) -> AppResult<InstallStatus> {
     let dest_clone = dest.clone();
     let tag_for_marker = tag.clone();
     tokio::task::spawn_blocking(move || {
-        github::extract_zip(&bytes, &dest_clone)?;
-        std::fs::write(dest_clone.join(BUNDLED_VERSION_FILE), tag_for_marker)?;
-        Ok::<(), AppError>(())
+        install_downloaded_bundle(&bytes, &tag_for_marker, &dest_clone)
     })
     .await
     .map_err(|e| AppError::Msg(e.to_string()))??;
@@ -490,10 +566,7 @@ pub async fn start(app: &AppHandle, strategy_id: &str) -> AppResult<()> {
 /// Restores the concrete strategy that was running before a failed manual
 /// Hydra scan. The scan owns its single-flight flag until restoration is
 /// complete, so this is the only start path allowed to bypass that flag.
-pub(crate) async fn restore_after_hydra_scan(
-    app: &AppHandle,
-    strategy_id: &str,
-) -> AppResult<()> {
+pub(crate) async fn restore_after_hydra_scan(app: &AppHandle, strategy_id: &str) -> AppResult<()> {
     start_inner(app, strategy_id, true).await
 }
 
@@ -563,7 +636,6 @@ pub fn stop(app: &AppHandle) {
     state.hydra.lock().unwrap().stop();
     *state.hydra_active_strategy_id.lock().unwrap() = None;
     state.hydra_active_target_hosts.lock().unwrap().clear();
-    proc::kill_image("winws.exe");
     *state.active_strategy.lock().unwrap() = None;
     crate::tray::update_tooltip(app, None);
     proc::emit_status(app, MODULE, false);
@@ -575,6 +647,12 @@ fn spawn_selected_strategy(
     strategy_id: &str,
     gaming: bool,
 ) -> AppResult<()> {
+    let strategy_id = if paths.uses_v2() && !strategies::is_known_for_root(strategy_id, &paths.root)
+    {
+        "bat:general.bat"
+    } else {
+        strategy_id
+    };
     let args = if strategies::is_batch(strategy_id) {
         strategies::build_batch_args(strategy_id, paths)?
     } else {
@@ -778,6 +856,23 @@ pub async fn add_general_domain(app: &AppHandle, domain: &str) -> AppResult<()> 
     Ok(())
 }
 
+fn install_downloaded_bundle(bytes: &[u8], tag: &str, destination: &Path) -> AppResult<()> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let extracted =
+        std::env::temp_dir().join(format!("fn-zapret-stage-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&extracted)?;
+    let result = (|| {
+        github::extract_zip(bytes, &extracted)?;
+        std::fs::write(extracted.join(BUNDLED_VERSION_FILE), tag)?;
+        install_bundle(&extracted, destination)
+    })();
+    let _ = std::fs::remove_dir_all(&extracted);
+    result
+}
+
 // ---- Auto-update of strategy lists / ipsets -----------------------------
 
 /// Re-download the release if a newer tag is available. Returns true if updated.
@@ -806,28 +901,9 @@ pub async fn update_lists(app: &AppHandle) -> AppResult<bool> {
     );
     let tag = latest;
     let tag_for_bundle = tag.clone();
-    tokio::task::spawn_blocking(move || {
-        let unique = format!(
-            "fn-zapret-update-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_nanos())
-                .unwrap_or(0)
-        );
-        let extracted = std::env::temp_dir().join(unique);
-        let result = (|| {
-            github::extract_zip(&bytes, &extracted)?;
-            std::fs::write(extracted.join(BUNDLED_VERSION_FILE), &tag_for_bundle)?;
-            merge_packaged_bundle(&extracted, &dest)
-        })();
-        if extracted.exists() {
-            let _ = std::fs::remove_dir_all(&extracted);
-        }
-        result
-    })
-    .await
-    .map_err(|e| AppError::Msg(e.to_string()))??;
+    tokio::task::spawn_blocking(move || install_downloaded_bundle(&bytes, &tag_for_bundle, &dest))
+        .await
+        .map_err(|e| AppError::Msg(e.to_string()))??;
 
     if let Some(state) = app.try_state::<AppState>() {
         *state.zapret_tag.lock().unwrap() = Some(tag);

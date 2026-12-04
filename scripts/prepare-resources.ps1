@@ -6,10 +6,10 @@ $zapretDestination = Join-Path $resourcesRoot "zapret"
 $tgwsDestination = Join-Path $resourcesRoot "tgws"
 $prerequisitesDestination = Join-Path $resourcesRoot "prerequisites"
 
-$zapretVersion = "1.10.0"
-$tgwsVersion = "v1.8.1"
-$zapretUrl = "https://sourceforge.net/projects/flowseal.mirror/files/$zapretVersion/zapret-discord-youtube-$zapretVersion.zip/download"
-$zapretArchiveSha256 = "6B7C5A66CFD055B8E361F8B5FB00F00B167260F21B1C03D589F6008417FB94A2"
+$zapretVersion = "2.0.0"
+$tgwsVersion = "v1.12.0"
+$zapretUrl = "https://github.com/Flowseal/zapret-discord-youtube/releases/download/$zapretVersion/zapret-discord-youtube-$zapretVersion.zip"
+$zapretArchiveSha256 = "D684DD566FF286A4C4FC5615E06455058859F01E98142E2853468A9509AC3D70"
 $zapretManifestPath = Join-Path $PSScriptRoot "zapret-$zapretVersion.sha256"
 $vcRedistUrl = "https://aka.ms/vc14/vc_redist.x64.exe"
 $zapretUserFiles = @(
@@ -20,24 +20,41 @@ $zapretUserFiles = @(
 $zapretRequiredFiles = @(
   "bin\ACTIVE_DISCORD_UDP.bin",
   "bin\ACTIVE_GAME_UDP.bin",
+  "bin\WinDivert.dll",
+  "bin\WinDivert64.sys",
   "bin\cygwin1.dll",
-  "bin\quic_initial_4pda.to.bin",
-  "bin\quic_initial_dbankcloud_ru.bin",
+  "bin\quic_initial_4pda_to.bin",
+  "bin\quic_initial_5ka_ru.bin",
+  "bin\quic_initial_lemana_pro.bin",
+  "bin\quic_initial_rutube_ru.bin",
+  "bin\quic_initial_steam_chat_com.bin",
   "bin\quic_initial_steamcommunity_com.bin",
+  "bin\quic_initial_steamstatic_com.bin",
   "bin\quic_initial_tencent_com.bin",
   "bin\quic_initial_www_google_com.bin",
+  "bin\quic_initial_www_google_com_2.bin",
+  "bin\quic_initial_www_google_com_3.bin",
   "bin\stun.bin",
   "bin\stun2.bin",
   "bin\tls_clienthello_4pda_to.bin",
+  "bin\tls_clienthello_5ka_ru.bin",
+  "bin\tls_clienthello_awswaf_com.bin",
   "bin\tls_clienthello_max_ru.bin",
+  "bin\tls_clienthello_sochi_park.bin",
+  "bin\tls_clienthello_steam_chat_com.bin",
+  "bin\tls_clienthello_steamstatic_com.bin",
+  "bin\tls_clienthello_teamspeak_com.bin",
   "bin\tls_clienthello_www_google_com.bin",
-  "bin\WinDivert.dll",
-  "bin\WinDivert64.sys",
-  "bin\winws.exe",
+  "bin\tls_clienthello_www_google_com_2.bin",
+  "bin\tls_clienthello_www_google_com_3.bin",
+  "bin\tls_clienthello_www_sferum_ru.bin",
+  "bin\winws2.exe",
   "general (ALT).bat",
   "general (ALT10).bat",
   "general (ALT11).bat",
   "general (ALT12).bat",
+  "general (ALT13).bat",
+  "general (ALT14).bat",
   "general (ALT2).bat",
   "general (ALT3).bat",
   "general (ALT4).bat",
@@ -50,6 +67,7 @@ $zapretRequiredFiles = @(
   "general (FAKE TLS AUTO ALT).bat",
   "general (FAKE TLS AUTO ALT2).bat",
   "general (FAKE TLS AUTO ALT3).bat",
+  "general (FAKE TLS AUTO ALT4).bat",
   "general (FAKE TLS AUTO).bat",
   "general (SIMPLE FAKE ALT).bat",
   "general (SIMPLE FAKE ALT2).bat",
@@ -61,6 +79,12 @@ $zapretRequiredFiles = @(
   "lists\list-exclude.txt",
   "lists\list-general.txt",
   "lists\list-google.txt",
+  "lua\blobs.lua",
+  "lua\quic-upgrade.lua",
+  "lua\wssize-compensate.lua",
+  "lua\wssize-retry.lua",
+  "lua\zapret-antidpi.lua",
+  "lua\zapret-lib.lua",
   "service.bat",
   "utils\check_updates.enabled",
   "utils\targets.txt",
@@ -125,16 +149,16 @@ if (!(Test-ZapretBundle $zapretDestination $zapretVersion)) {
       throw "Zapret archive checksum mismatch: expected $zapretArchiveSha256, got $archiveHash"
     }
     Expand-Archive -LiteralPath $archive -DestinationPath $extracted -Force
-    $winws = Get-ChildItem $extracted -Recurse -Filter "winws.exe" -File | Select-Object -First 1
+    $winws = Get-ChildItem $extracted -Recurse -Filter "winws2.exe" -File | Select-Object -First 1
     if (!$winws) {
-      throw "The Zapret archive does not contain winws.exe"
+      throw "The Zapret archive does not contain winws2.exe"
     }
     $sourceRoot = if ($winws.Directory.Name -eq "bin") { $winws.Directory.Parent.FullName } else { $winws.Directory.FullName }
 
     # Replace only upstream-owned runtime paths. Project attribution files in
     # the resource root remain intact, while a stale release cannot turn into
     # a mixed-version bundle.
-    foreach ($relative in @("bin", "lists", "utils")) {
+    foreach ($relative in @("bin", "lists", "utils", "lua")) {
       $target = Join-Path $zapretDestination $relative
       if (Test-Path -LiteralPath $target) {
         Remove-Item -LiteralPath $target -Recurse -Force
@@ -182,11 +206,14 @@ $checksumLines = Get-ChildItem -LiteralPath $zapretDestination -File -Recurse -F
 [System.IO.File]::WriteAllLines($checksumPath, $checksumLines, [System.Text.Encoding]::ASCII)
 
 $tgwsExe = Join-Path $tgwsDestination "TgWsProxy_headless.exe"
-if (!(Test-Path $tgwsExe) -or (Get-Item $tgwsExe).Length -lt 1MB) {
+$tgwsStamp = Join-Path $tgwsDestination ".fn-bundled-version"
+$cachedTgwsVersion = if (Test-Path -LiteralPath $tgwsStamp) { (Get-Content -Raw -LiteralPath $tgwsStamp).Trim() } else { "" }
+if (!(Test-Path $tgwsExe) -or (Get-Item $tgwsExe).Length -lt 1MB -or $cachedTgwsVersion -ne $tgwsVersion.TrimStart("v")) {
   & (Join-Path $PSScriptRoot "build-tgws-headless.ps1") -OutputPath $tgwsExe
   if (!(Test-Path $tgwsExe) -or (Get-Item $tgwsExe).Length -lt 1MB) {
     throw "Headless TGWS build failed: $tgwsExe"
   }
+  Set-Content -LiteralPath $tgwsStamp -Value ($tgwsVersion.TrimStart("v")) -NoNewline -Encoding Ascii
 }
 
 $vcRedist = Join-Path $prerequisitesDestination "VC_redist.x64.exe"

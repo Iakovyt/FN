@@ -1,9 +1,9 @@
 # TGWS source
 
-This directory contains the TGWS 1.8.1 proxy source used by FN.
+This directory contains the TGWS 1.12.0 proxy source used by FN.
 
 - `source/proxy/` - upstream proxy implementation.
-- `source/LICENSE` - upstream GPL-3.0 license.
+- `source/LICENSE` - upstream MIT license.
 - `../../../scripts/tgws_headless.py` - FN headless entry point.
 - `../../../scripts/build-tgws-headless.ps1` - reproducible Windows build.
 
