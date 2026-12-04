@@ -1,0 +1,100 @@
+name: FN 2.0.0 Windows release
+on:
+  push:
+    branches: ['build/fn-2.0.0']
+    paths: ['.github/workflows/fn-200.yml']
+permissions:
+  contents: read
+concurrency:
+  group: fn-200-release
+  cancel-in-progress: false
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: FN-2.0.0
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '22'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Verify and extract source
+        working-directory: .
+        run: |
+          $archive = 'FN_2.0.0_preview_source.zip'
+          if ((Get-FileHash $archive).Hash.ToLowerInvariant() -ne 'aea938a90a15caf207c5c3614f84bed1632b03f0b717e0aaeca5168b6cc24ddb') { throw 'Source checksum mismatch' }
+          Expand-Archive -LiteralPath $archive -DestinationPath . -Force
+      - name: Build and verify Windows x64 installer
+        shell: pwsh
+        run: |
+          npm ci
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run tauri build -- --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = Get-ChildItem 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter 'FN_2.0.0_x64-setup.exe' -File | Select-Object -First 1
+          if (!$exe -or $exe.Length -lt 50MB) { throw 'Offline installer missing or incomplete' }
+          $release = New-Item -ItemType Directory -Force '../release'
+          Copy-Item $exe.FullName $release.FullName
+          $hash = (Get-FileHash $exe.FullName).Hash.ToLowerInvariant()
+          Set-Content -Path (Join-Path $release.FullName 'SHA256SUMS.txt') -Value "$hash  $($exe.Name)" -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: FN-2.0.0-windows-x64
+          path: release/*
+          compression-level: 0
+          if-no-files-found: error
+  publish:
+    needs: windows
+    runs-on: ubuntu-latest
+    if: github.repository == 'Iakovyt/FN' && github.ref == 'refs/heads/build/fn-2.0.0'
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: FN-2.0.0-windows-x64
+          path: release
+      - name: Publish FN 2.0.0
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          expected=1098f4e92b8f7d5b50decc95c264faee5a852893
+          git fetch origin main
+          test "$(git rev-parse FETCH_HEAD)" = "$expected"
+          if git ls-remote --exit-code origin refs/tags/v2.0.0 >/dev/null; then echo 'Tag already exists'; exit 1; fi
+          test -f release/FN_2.0.0_x64-setup.exe
+          (cd release && sha256sum -c SHA256SUMS.txt)
+          cp FN_2.0.0_preview_source.zip "$RUNNER_TEMP/fn-source.zip"
+          echo 'aea938a90a15caf207c5c3614f84bed1632b03f0b717e0aaeca5168b6cc24ddb  fn-source.zip' | (cd "$RUNNER_TEMP" && sha256sum -c -)
+          unzip -q "$RUNNER_TEMP/fn-source.zip" -d "$RUNNER_TEMP"
+          git checkout --detach "$expected"
+          git rm -rq -- .
+          cp -a "$RUNNER_TEMP/FN-2.0.0/." .
+          git add -A -- . ':!release'
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Release FN 2.0.0'
+          git push origin HEAD:refs/heads/main
+          cat > "$RUNNER_TEMP/fn-release-notes.md" <<'EOF'
+          ### FN 2.0.0 для Windows 10/11 x64
+          - Zapret 2.0.0 и совместимые стабильные обновления Zapret 2.x с проверкой SHA-256.
+          - TGWS Proxy 1.12.0. Hydra запускается только вручную.
+          - Для установки скачайте FN_2.0.0_x64-setup.exe. Контрольная сумма в SHA256SUMS.txt.
+          - Установщик не подписан. Сборка проверена в GitHub Actions; работа WinDivert и автообновления на пользовательском ПК отдельно не проверялась.
+          EOF
+          gh release create v2.0.0 release/FN_2.0.0_x64-setup.exe release/SHA256SUMS.txt --repo Iakovyt/FN --target "$(git rev-parse HEAD)" --title 'FN 2.0.0' --notes-file "$RUNNER_TEMP/fn-release-notes.md"
