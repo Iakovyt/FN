@@ -40,6 +40,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm pkg set 'scripts.prepare:resources=pwsh -NoProfile -File scripts/prepare-resources.ps1'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm run tauri build -- --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $exe = Get-ChildItem 'src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis' -Filter 'FN_2.0.0_x64-setup.exe' -File | Select-Object -First 1
