@@ -100,14 +100,26 @@ impl std::fmt::Display for ProbeError {
     }
 }
 
-/// TCP connect + TLS handshake to `domain:port`. Returns latency in ms on
-/// success. Reuses `reqwest` (already a dependency, and the same mechanism
-/// `zapret::health_check()` already relies on) rather than hand-rolling a
-/// TLS client — the whole point is to exercise a real handshake the same
-/// way any normal HTTPS client on the machine would.
+/// On Windows use the same direct HTTPS client and protocol checks as the
+/// bundled Zapret test. Any valid HTTP response confirms reachability.
+#[cfg(windows)]
+pub async fn probe_tls(domain: &str, port: u16, timeout: Duration) -> Result<u64, ProbeError> {
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|root| root.is_absolute())
+        .ok_or_else(|| ProbeError::ConnectFailed("SystemRoot не найден".into()))?;
+    let curl = system_root.join("System32").join("curl.exe");
+    super::https_probe::probe(&curl, &format!("https://{domain}:{port}"), timeout)
+        .await
+        .map_err(ProbeError::ConnectFailed)
+}
+
+#[cfg(not(windows))]
 pub async fn probe_tls(domain: &str, port: u16, timeout: Duration) -> Result<u64, ProbeError> {
     let client = reqwest::Client::builder()
         .timeout(timeout)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| ProbeError::ConnectFailed(e.to_string()))?;
     let url = format!("https://{domain}:{port}");
@@ -183,7 +195,7 @@ pub async fn probe_udp_relay(
 const HYDRA_BENCH_HOSTLIST: &str = "hydra-benchmark.txt";
 const HYDRA_PRODUCTION_HOSTLIST: &str = "hydra-target.txt";
 const SETTLE_TIME: Duration = Duration::from_millis(800);
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const ATTEMPTS_PER_TARGET: usize = 1;
 // With two default targets, a partial success tops out below 0.75. Requiring
 // this threshold prevents Hydra from activating a strategy that only fixes
@@ -400,9 +412,16 @@ async fn bench_one(
                     }
                 }
             };
-            if let Ok(latency) = result {
-                successes += 1;
-                latencies.push(latency);
+            match result {
+                Ok(latency) => {
+                    successes += 1;
+                    latencies.push(latency);
+                }
+                Err(error) => crate::proc::log(
+                    app,
+                    "zapret",
+                    format!("Hydra: «{}», {}: {error}", strategy.name, probe.host),
+                ),
             }
         }
     }
@@ -534,6 +553,7 @@ pub async fn run_benchmark(
 
     let mut best: Option<(Strategy, f64)> = None;
     let mut failures = Vec::new();
+    let mut completed_probes = false;
 
     for (index, strategy) in pool.iter().enumerate() {
         if scan_cancel_requested(app) {
@@ -553,7 +573,10 @@ pub async fn run_benchmark(
             return Err(scan_cancelled_error());
         }
         let (score, history_detail) = match result {
-            Ok(score) => (score, format!("score={score:.3}")),
+            Ok(score) => {
+                completed_probes = true;
+                (score, format!("score={score:.3}"))
+            }
             Err(error) => {
                 let message = error.to_string();
                 crate::proc::log(
@@ -624,12 +647,10 @@ pub async fn run_benchmark(
             } else {
                 crate::proc::emit_status(app, "zapret", false);
             }
-            let message = failures.last().map_or_else(
-                || {
-                    "Все стратегии проверены, но Discord и YouTube не ответили. Проверьте подключение и повторите автоподбор.".to_string()
-                },
-                |last| format!("Не удалось запустить рабочую стратегию. Последняя ошибка: {last}"),
-            );
+            let message = match (completed_probes, failures.last()) {
+                (false, Some(last)) => format!("Hydra не смогла запустить ни одну стратегию. Последняя ошибка: {last}"),
+                _ => "Hydra не нашла стратегию, прошедшую проверку всех выбранных целей. Подробности в журнале Zapret.".to_string(),
+            };
             let _ = app.emit("benchmark_exhausted", json!({ "message": message }));
             Err(AppError::Msg(message))
         }

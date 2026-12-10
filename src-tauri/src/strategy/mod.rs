@@ -1,3 +1,5 @@
+#[cfg(any(windows, test))]
+mod https_probe;
 pub mod bat_import;
 pub mod benchmark;
 pub mod fake_tls;
