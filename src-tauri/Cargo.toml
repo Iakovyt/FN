@@ -1,6 +1,6 @@
 [package]
 name = "fn-app"
-version = "2.0.0"
+version = "2.0.1"
 description = "FN — DPI bypass & proxy control center"
 authors = ["FN"]
 edition = "2021"
