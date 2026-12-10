@@ -452,7 +452,7 @@
 
         <section class="settings-card about">
           <strong>О приложении</strong>
-          <span>FN 2.0.0 · Tauri + Rust + Svelte</span>
+          <span>FN 2.0.1 · Tauri + Rust + Svelte</span>
           <small>Использует Zapret 2.0.0 и TGWS Proxy от Flowseal, WinDivert, Microsoft Visual C++ Runtime и WebView2.</small>
         </section>
 
